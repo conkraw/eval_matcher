@@ -150,8 +150,8 @@ class WorkbookExportTests(unittest.TestCase):
         data = to_workbook_data(self.result, self.run, settings)
         self.assertIn("Peer names need review: 2026-11-17", data["Coverage"][0][-1])
         run = dict(data["Run settings"])
-        self.assertEqual(run["Minimum peer shared scheduled days"], 4)
-        self.assertIn("QGenda coverage does not determine peer matches", run["Peer exposure definition"])
+        self.assertEqual(run["Minimum daytime peer shared days"], 4)
+        self.assertIn("QGenda coverage does not determine peer matches", run["Daytime peer exposure definition"])
 
     def test_simple_default_has_only_four_columns_and_preserves_selection(self):
         self.add_peer_matches()

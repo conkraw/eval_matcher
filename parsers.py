@@ -484,6 +484,284 @@ def parse_team_schedule(data: bytes, filename: str, default_start=None, default_
     return result
 
 
+_NIGHT_COLUMNS = {
+    **_TEAM_COLUMNS,
+    "service": {"service", "nightservice", "overnightservice"},
+    "assignment_kind": {"assignmentkind", "assignmenttype", "kind", "coveragetype"},
+    "date": {"date", "shiftdate", "nightdate"},
+    "role": {"role", "level", "pgy"},
+}
+_NIGHT_TEAMS = {
+    "Gen Peds": "Night Gen Peds",
+    "Subspecialty": "Night Subspecialty",
+    "Night ED Admit": "Night ED Admit",
+}
+
+
+def _night_service(value: Any) -> str:
+    key = _key(value)
+    if "subspecialty" in key:
+        return "Subspecialty"
+    if "edadmit" in key:
+        return "Night ED Admit"
+    if key in {"genpeds", "generalpediatrics", "nightgenpeds", "nightgeneralpediatrics", "inpatientintern", "inpatientconsultsenior"}:
+        return "Gen Peds"
+    return ""
+
+
+def _night_sheet_kind(table: dict, filename: str) -> str:
+    headings = [_text(table["name"])]
+    for row in table["rows"][:8]:
+        columns = _find_columns(row, _NIGHT_COLUMNS)
+        if "resident_raw" in columns and ("date" in columns or {"start_date", "end_date"} <= columns.keys()):
+            break
+        headings.extend(_text(value) for value in row if _text(value))
+    if table["name"] == "CSV":
+        headings.append(Path(filename).stem)
+    keys = [_key(value) for value in headings]
+    if any("saturdaynight" in value and ("crosscover" in value or "xc" in value) for value in keys):
+        return "saturday_cross_cover"
+    if any("nightedadmit" in value for value in keys):
+        return "night_ed_admit"
+    if any("nightteam" in value for value in keys):
+        return "night_team"
+    return ""
+
+
+def _night_book_period(tables: list[dict], defaults: tuple[date, date] | None) -> tuple[date, date] | None:
+    setup = []
+    headers = []
+    for table in tables:
+        starts, ends = [], []
+        for row in table["rows"][:12]:
+            for c, value in enumerate(row):
+                label = _key(value)
+                if label in {"blockstartdate", "blockenddate"}:
+                    parsed = next((_full_date(v) for v in row[c + 1:] if _full_date(v)), None)
+                    if parsed:
+                        (starts if label == "blockstartdate" else ends).append(parsed)
+                span = _date_span(_text(value))
+                if span:
+                    headers.append(span)
+        if len(set(starts)) == len(set(ends)) == 1 and starts[0] <= ends[0]:
+            setup.append((starts[0], ends[0]))
+    for candidates in (setup, headers):
+        unique = set(candidates)
+        if len(unique) == 1:
+            return next(iter(unique))
+        if len(unique) > 1:
+            return None
+    return defaults
+
+
+def _night_date(value: Any, context: tuple[date, date] | None) -> date | None:
+    explicit = _full_date(value)
+    if explicit is not None:
+        return explicit
+    candidates = _date_candidates(_text(value), *(context or (None, None)))
+    if context:
+        candidates = [day for day in candidates if context[0] <= day <= context[1]]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _night_record(name: str, service: str, kind: str, span: tuple[date, date], source: str, row: int, notes: str = "", role: str = "", **extra) -> dict:
+    return {
+        "resident_raw": name, "team": _NIGHT_TEAMS[service], "service": service,
+        "assignment_kind": kind, "start_date": span[0].isoformat(), "end_date": span[1].isoformat(),
+        "source": source, "source_row": row, "notes": notes, "role": role,
+        "needs_review": False, **extra,
+    }
+
+
+def _night_card_role(rows: list[list[Any]], r: int, c: int) -> str:
+    for above in range(r - 1, -1, -1):
+        value = _text(rows[above][c]) if c < len(rows[above]) else ""
+        if re.match(r"^Name\s*:", value, re.I):
+            break
+        if re.search(r"\b(?:Senior|Intern)\b|\b(?:PM|Night)\s+ED\s+Admit", value, re.I) and not re.search(r"NIGHT\s+TEAM\s*\||CROSS.COVER", value, re.I):
+            return value
+    return ""
+
+
+def _night_card_lines(rows: list[list[Any]], r: int, c: int) -> list[tuple[int, str]]:
+    lines = []
+    for below in range(r + 1, len(rows)):
+        value = _text(rows[below][c]) if c < len(rows[below]) else ""
+        section_break = any(re.match(r"^(?:NIGHT\s+TEAM|SATURDAY\s+NIGHT\s+CROSS.COVER)", _text(cell), re.I) for cell in rows[below])
+        if re.match(r"^Name\s*:", value, re.I) or section_break:
+            break
+        if value and value != "#VALUE!":
+            lines.append((below, value))
+    return lines
+
+
+def _cross_cover_section(rows: list[list[Any]], r: int) -> tuple[int, list[str]] | None:
+    for above in range(r - 1, -1, -1):
+        headings = [_text(value) for value in rows[above] if re.search(r"SATURDAY\s+NIGHT\s+CROSS.COVER", _text(value), re.I)]
+        if headings:
+            return above, headings
+    return None
+
+
+def _parse_night_cards(table: dict, filename: str, kind: str, context: tuple[date, date] | None, result: dict) -> bool:
+    rows, sheet = table["rows"], table["name"]
+    cards = [(r, c, re.sub(r"^Name\s*:\s*", "", _text(value), flags=re.I)) for r, row in enumerate(rows) for c, value in enumerate(row) if re.match(r"^Name\s*:", _text(value), re.I)]
+    if not cards:
+        return False
+    warned_sections = set()
+    local_context = _team_context(rows, sheet, filename)[0] or context
+    for r, c, name in cards:
+        if not name or re.fullmatch(r"[_\s-]+", name):
+            continue
+        source = _source(filename, sheet, r + 1, c + 1)
+        role = _night_card_role(rows, r, c)
+        lines = _night_card_lines(rows, r, c)
+        notes = " | ".join(text for _, text in lines)
+        if kind == "saturday_cross_cover":
+            section = _cross_cover_section(rows, r)
+            raw_dates = []
+            if section:
+                for heading in section[1]:
+                    match = re.search(rf"\bDate\s*:\s*({_NUM_DATE})\b", heading, re.I)
+                    if match:
+                        raw_dates.append(match.group(1))
+            raw_dates = list(dict.fromkeys(raw_dates))
+            day = _night_date(raw_dates[0], local_context) if len(raw_dates) == 1 else None
+            service = _night_service(role)
+            if not day or not service:
+                result["issues"].append(_issue("error", "invalid_night_cross_cover_card", "This cross-cover card needs one explicit section date with an identifiable year and a recognized service role.", source, name))
+                continue
+            date_source = _source(filename, sheet, section[0] + 1)
+            review = day.weekday() != 5
+            if review and section[0] not in warned_sections:
+                result["issues"].append(_issue("warning", "night_cross_cover_date_needs_review", f"The Saturday cross-cover section is dated {day.isoformat()}, which is a {day:%A}. The literal date was retained and its assignments need review.", date_source))
+                warned_sections.add(section[0])
+            result["records"].append(_night_record(name, service, kind, (day, day), source, r + 1, notes, role, needs_review=review, date_source=date_source, source_refs=[source, date_source]))
+            continue
+
+        dated = [(row, text) for row, text in lines if re.match(r"^(?:Rotation\s+)?Dates?\s*:", text, re.I)]
+        span = _date_span(dated[0][1], *(local_context or (None, None))) if len(dated) == 1 else None
+        if span is None:
+            result["issues"].append(_issue("error", "invalid_night_card_dates", "This night assignment needs explicit individual Dates and an identifiable year. The whole block was not substituted.", source, name))
+            continue
+        date_source = _source(filename, sheet, dated[0][0] + 1, c + 1)
+        if kind == "night_ed_admit":
+            result["records"].append(_night_record(name, "Night ED Admit", kind, span, source, r + 1, notes, role, date_source=date_source, source_refs=[source, date_source]))
+            continue
+
+        split_lines = [(row, text) for row, text in lines if re.match(r"^(?:Subspecialty|Gen\s+Peds|General\s+Pediatrics)\s*[-:]?\s*week", _dashes(text), re.I)]
+        if split_lines:
+            for row, text in split_lines:
+                service_text = re.split(r"\s*[-:]?\s*week", _dashes(text), maxsplit=1, flags=re.I)[0]
+                service = _night_service(service_text)
+                service_span = _date_span(text, *span)
+                if not service or service_span is None:
+                    result["issues"].append(_issue("error", "invalid_night_service_dates", "This night service needs explicit dates within the resident's individual night assignment.", _source(filename, sheet, row + 1, c + 1), name))
+                    continue
+                service_source = _source(filename, sheet, row + 1, c + 1)
+                result["records"].append(_night_record(name, service, kind, service_span, source, r + 1, notes, role, date_source=date_source, service_source=service_source, source_refs=[source, date_source, service_source]))
+        else:
+            service_lines = [(row, text) for row, text in lines if re.match(r"^Service\s*:", text, re.I)]
+            services = {_night_service(re.sub(r"^Service\s*:\s*", "", text, flags=re.I)) for _, text in service_lines}
+            services.discard("")
+            if len(services) != 1:
+                result["issues"].append(_issue("error", "missing_night_service", "This night card needs a Gen Peds or Subspecialty service, or dated service weeks.", source, name))
+                continue
+            service = next(iter(services))
+            service_source = _source(filename, sheet, service_lines[0][0] + 1, c + 1)
+            result["records"].append(_night_record(name, service, kind, span, source, r + 1, notes, role, date_source=date_source, service_source=service_source, source_refs=[source, date_source, service_source]))
+    return True
+
+
+def _parse_night_rows(table: dict, filename: str, sheet_kind: str, context: tuple[date, date] | None, result: dict) -> bool:
+    rows, sheet = table["rows"], table["name"]
+    header, columns = None, {}
+    for r, row in enumerate(rows[:40]):
+        found = _find_columns(row, _NIGHT_COLUMNS)
+        if "resident_raw" in found and ("team" in found or "service" in found or sheet_kind == "night_ed_admit") and ("date" in found or {"start_date", "end_date"} <= found.keys()):
+            header, columns = r, found
+            break
+    if header is None:
+        return False
+    found_night = bool(sheet_kind)
+    for r, row in enumerate(rows[header + 1:], header + 1):
+        if not any(_text(v) for v in row):
+            continue
+        raw_kind = _key(_value(row, columns, "assignment_kind"))
+        kinds = {"nightteam": "night_team", "nightedadmit": "night_ed_admit", "saturdaycrosscover": "saturday_cross_cover", "saturdaynightxc": "saturday_cross_cover"}
+        kind = kinds.get(raw_kind, sheet_kind)
+        raw_team = _text(_value(row, columns, "team"))
+        raw_service = _text(_value(row, columns, "service"))
+        if not raw_kind and not raw_service and _team_from_text(raw_team):
+            continue
+        service = _night_service(raw_service or raw_team)
+        explicit_night = bool(kind or "night" in raw_team.casefold() or "service" in columns)
+        if not explicit_night:
+            continue
+        found_night = True
+        name = _text(_value(row, columns, "resident_raw"))
+        source = _source(filename, sheet, r + 1)
+        if raw_kind and raw_kind not in kinds:
+            result["issues"].append(_issue("error", "unrecognized_night_assignment_kind", "Use night_team, night_ed_admit, or saturday_cross_cover for the assignment kind.", source, name))
+            continue
+        kind = kind or ("night_ed_admit" if service == "Night ED Admit" else "night_team")
+        service = service or ("Night ED Admit" if kind == "night_ed_admit" else "")
+        single = _value(row, columns, "date")
+        if _text(single):
+            start = end = _night_date(single, context)
+        else:
+            start = _night_date(_value(row, columns, "start_date"), context)
+            end = _night_date(_value(row, columns, "end_date"), context)
+        if not name or not service or not start or not end or end < start or (kind == "saturday_cross_cover" and start != end):
+            result["issues"].append(_issue("error", "invalid_night_assignment_row", "Each night row needs a resident, a recognized service, and explicit valid dates. Cross-cover rows represent one night.", source, name))
+            continue
+        review = kind == "saturday_cross_cover" and start.weekday() != 5
+        if review:
+            result["issues"].append(_issue("warning", "night_cross_cover_date_needs_review", f"The Saturday cross-cover row is dated {start.isoformat()}, which is a {start:%A}. The literal date was retained and needs review.", source, name))
+        result["records"].append(_night_record(name, service, kind, (start, end), source, r + 1, _text(_value(row, columns, "notes")), _text(_value(row, columns, "role")), needs_review=review, date_source=source, source_refs=[source]))
+    return found_night
+
+
+def parse_night_schedule(data: bytes, filename: str, default_start=None, default_end=None) -> dict:
+    """Read dated Ward A night rosters without treating them as day teams.
+
+    A day-only upload returns an empty result without an error. Night team
+    cards are split by their explicit service weeks. Defaults supply a year,
+    never an individual's missing shift or rotation dates.
+    """
+    result = _result()
+    start, end = _full_date(default_start), _full_date(default_end)
+    if (default_start is not None or default_end is not None) and (not start or not end or end < start):
+        result["issues"].append(_issue("error", "invalid_night_default_period", "Selected night dates must include a valid start and end date.", filename))
+        return result
+    tables = _read_or_issue(data, filename, result)
+    context = _night_book_period(tables, (start, end) if start and end else None)
+    selected, skipped, layouts = [], [], []
+    for table in tables:
+        kind = _night_sheet_kind(table, filename)
+        if kind and _parse_night_cards(table, filename, kind, context, result):
+            selected.append(table["name"])
+            layouts.append("Night assignment cards")
+        elif _parse_night_rows(table, filename, kind, context, result):
+            selected.append(table["name"])
+            layouts.append("Night assignment rows")
+        elif kind:
+            selected.append(table["name"])
+            result["issues"].append(_issue("warning", "unrecognized_night_sheet", "This night sheet has no recognized dated assignment cards or row table.", f"{filename} / {table['name']}"))
+        else:
+            skipped.append(table["name"])
+    result["meta"] = {
+        "selected_sheets": selected, "skipped_sheets": skipped,
+        "has_night_layout": bool(selected), "layout": ", ".join(dict.fromkeys(layouts)),
+        "date_start": min((r["start_date"] for r in result["records"]), default=""),
+        "date_end": max((r["end_date"] for r in result["records"]), default=""),
+        "record_count": len(result["records"]),
+        "period_start": context[0].isoformat() if context else "",
+        "period_end": context[1].isoformat() if context else "",
+    }
+    return result
+
+
 _QGENDA_COLUMNS = {
     "attending": {"attending", "attendingname", "faculty", "facultyname", "staff", "staffname", "provider", "providername", "person", "name", "employee", "employeename"},
     "task": {"task", "taskname", "shift", "shiftname", "assignment", "service", "duty"},

@@ -1,6 +1,6 @@
 # Ward A Evaluation Matcher
 
-Version 0.3.0
+Version 0.4.0
 
 This Streamlit app prepares a line-by-line evaluation assignment worksheet from resident rotations, dated team assignments, and hospitalist schedules. Ward A includes resident evaluations of faculty, faculty evaluations of residents, and resident evaluations of other residents.
 
@@ -18,7 +18,7 @@ For Streamlit Community Cloud, put the extracted files in a repository and selec
 ## The matching workflow
 
 1. Upload the full resident schedule and select the block. The supplied annual schedule is recognized, including continuation rows and partial-block rotations.
-2. Upload the wards workbook. When it contains Blue Team and White Team worksheets, those are selected automatically. Other rotations, nights, and setup worksheets are listed as skipped. You can also upload separate team files or add dated manual assignments.
+2. Upload the wards workbook. The app reads Blue Team, White Team, Night Team, and Night ED Admit worksheets from the same file. Saturday night cross-cover is recognized and can be included through Utilities. Other rotations and setup worksheets are not matched. You can also upload separate team files or add dated manual assignments.
 3. Upload the matching hospitalist QGenda export for attending evaluations. The supplied Calendar By Staff layout is recognized. More than one file can be loaded if the period spans exports. When only resident-to-resident evaluations are enabled, the app can proceed directly from Teams to Review.
 4. Review the assignments and download Excel. Include controls which rows are exported. Notes are kept with stable evaluator, person-to-evaluate, and direction identifiers. Filters change the display without changing which rows are selected. The Resident filter finds either resident in a resident-to-resident assignment.
 
@@ -37,12 +37,27 @@ Changing a source, date, or matching rule recalculates the results and clears ol
 | Extra White Team assignment | Sabeen Habib |
 | Evaluation directions | Resident evaluates faculty, faculty evaluates resident, and resident evaluates resident |
 | Weekends | Included within dated assignments |
+| Night resident rotation names | NH, NO, Nights, Night Float, Night ED Admit |
+| Hospitalist night task | Night Call, including Night Call 9p-7a |
+| Minimum night overlap | One shared scheduled night, with separate faculty and peer thresholds |
+| Night peer groups | Same service: Gen Peds or Subspecialty, with Night ED Admit kept separate |
+| Saturday night cross-cover | Recognized, with inclusion controlled in Utilities |
 
-Both minimum-day settings are provisional and can be changed independently. Emma's email does not specify a Ward A minimum. The Emergency Medicine requirement to work together more than once has not been applied to Ward A.
+The exposure thresholds are provisional and can be changed independently. Emma's email does not specify a Ward A minimum. The Emergency Medicine requirement to work together more than once has not been applied to Ward A.
 
 The additional White Team assignment comes from Emma's email. It is a policy-based assignment, so the shared-day count stays blank when that attending has no matching QGenda dates.
 
-## What the matcher checks
+## Night call
+
+Night call uses the dated Night Team and Night ED Admit assignments, the recognized night rotation intervals in the resident schedule, and the hospitalist Night Call duty in QGenda. A daytime Blue or White assignment does not create a night match. Night resident-to-faculty and faculty-to-resident evaluations use the same night exposure dates. The fixed White Team attending rule is not applied to nights.
+
+The Night Team sheet separates Gen Peds and Subspecialty service. Senior service assignments and interns' dated service changes are read from the workbook. Resident-to-resident night matches initially stay within those service groups. Utilities can instead match everyone on the Night Team during overlapping dates. Night ED Admit remains a separate group. Night peers do not depend on attending coverage.
+
+Each QGenda date identifies the night starting on that date. A 9p-7a duty is counted once, on its listed start date. The daytime weekend exclusion does not remove night assignments. Minimum shared-night thresholds are adjustable independently of the daytime thresholds.
+
+Saturday cross-cover uses explicitly dated assignments when enabled. These can occur while the resident is on a different main rotation. Valid dated replacements prevent the regular night team from being counted in the replaced service and role. Inconsistent or missing cross-cover dates are flagged for review. The supplied Block 6 sheet labels November 29 as Saturday even though it is Sunday, so that date is retained for review and is not silently changed to November 28.
+
+## What the daytime matcher checks
 
 A scheduled attending match requires the same date to appear in the resident's Ward A interval, the resident's Blue or White team interval, the selected evaluation period, and the attending's mapped QGenda duty. Each calendar day counts once. Duplicate copies of a duty do not increase the overlap.
 
@@ -65,6 +80,7 @@ The sidebar Utilities section can change:
 - Rotation names, team names, and QGenda task labels.
 - Separate minimum shared scheduled days for attending and resident-to-resident evaluations, and the enabled evaluation directions.
 - Additional fixed attending assignments.
+- Night rotation names, hospitalist Night Call task labels, minimum nights, peer groups, and Saturday cross-cover inclusion.
 - Resident and attending name mappings.
 - Column profiles for unfamiliar rectangular exports.
 - Saved draft rules for future rotations.
@@ -95,7 +111,7 @@ Excel is a snapshot of one run. Changes to source schedules or rules require a n
 
 Utilities saves settings to `data/settings.json` by default. Set `WARD_A_DATA_DIR` to a persistent directory if your deployment provides one. Use Download settings to keep a backup and restore it through Utilities when needed.
 
-Settings from version 0.1 are upgraded when loaded or restored. Existing rules and mappings are retained. Resident-to-resident evaluations are added with a one-day minimum. Once the new setting exists, the app preserves your selected directions and threshold, including a decision to disable resident-to-resident evaluations. Settings continue to use schema version 1.
+Older settings are upgraded when loaded or restored. Existing rules and mappings are retained. Version 0.1 settings gain resident-to-resident controls, and settings from before version 0.4 gain night-call controls. Once those settings exist, the app preserves your selections and thresholds, including decisions to disable peer or night evaluations. Settings continue to use schema version 1.
 
 Settings survive app restarts only when the host retains that directory. Streamlit Community Cloud storage can reset during deployment or host restarts, so a downloaded settings backup is the portable copy. This version does not connect to an external archive.
 
@@ -105,7 +121,7 @@ Uploaded schedules and review selections are held in the current browser session
 
 The supplied annual schedule, combined Block 6 wards workbook, and Block 6 hospitalist export were parsed. Blue and White worksheets were selected automatically. The original White-only CSV and the hospitalist calendar from the adjacent block were also checked to verify the date mismatch behavior.
 
-Targeted automated checks cover date boundaries, year rollover, names, aliases, duplicate rows, team conflicts, missing coverage, fixed assignments, evaluation directions, footer notes, and workbook output. Resident-to-resident checks cover same-team overlap, reciprocal assignments, self-exclusion, team changes, independent thresholds, and independence from attending coverage. Streamlit AppTest checks covered navigation, settings, review controls, and download preparation. Include selections and notes were checked across reruns, filters, and changed input dates.
+Targeted automated checks cover date boundaries, year rollover, names, aliases, duplicate rows, team conflicts, missing coverage, fixed assignments, evaluation directions, footer notes, and workbook output. Resident-to-resident checks cover same-team overlap, reciprocal assignments, self-exclusion, team changes, independent thresholds, and independence from attending coverage. Night checks cover service changes, dated cross-cover, malformed dates, Night Call task selection, separate overlap thresholds, and independence from the daytime weekend setting. Streamlit AppTest checks covered navigation, settings, review controls, download preparation, optional Saturday cross-cover, night team filters, and files containing only night assignments. Include selections and notes were checked across reruns, filters, and changed input dates.
 
 For the next operational check, compare one completed block with Emma's prior assignment list. Decide the intended minimum exposure and how weekend coverage and partial clinic days should affect matches before using a whole block's output for routine assignment.
 
@@ -120,4 +136,4 @@ python -m pytest -q tests
 
 ## Next modules
 
-Resident-to-rotation evaluations, night coverage, ED Admit, Ward B, and the other rotations in the original email are not implemented in version 0.3.0. The settings structure leaves room to add each rotation and its rules separately.
+Resident-to-rotation evaluations, daytime ED Admit, Ward B, and the other rotations in the original email are not implemented in version 0.4.0. The settings structure leaves room to add each rotation and its rules separately.

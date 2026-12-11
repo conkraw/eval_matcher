@@ -60,3 +60,30 @@ def test_upgrade_does_not_hide_invalid_directions():
     settings = legacy_settings()
     settings["rotations"]["Ward A"]["directions"] = []
     assert any("supported evaluation direction" in message for message in validate_settings(upgrade_settings(settings)))
+
+
+def test_night_upgrade_preserves_existing_choices_and_adds_defaults_once():
+    settings = deepcopy(DEFAULT_SETTINGS)
+    rule = settings["rotations"]["Ward A"]
+    del rule["night_call"]
+    rule["peer_min_overlap_days"] = 3
+    rule["directions"] = FACULTY_DIRECTIONS.copy()
+    upgraded = upgrade_settings(settings)
+    night = upgraded["rotations"]["Ward A"]["night_call"]
+    assert night["enabled"] is True
+    assert night["task_labels"] == ["Night Call", "Night Call 9p-7a"]
+    assert upgraded["rotations"]["Ward A"]["directions"] == FACULTY_DIRECTIONS
+    assert upgraded["rotations"]["Ward A"]["peer_min_overlap_days"] == 3
+    night["enabled"] = False
+    night["include_saturday_cross_cover"] = True
+    assert upgrade_settings(upgraded) == upgraded
+    assert validate_settings(upgraded) == []
+
+
+def test_night_settings_validate_without_changing_day_rules():
+    for field, value in [("enabled", "yes"), ("task_labels", []), ("rotation_aliases", [""]),
+                         ("min_overlap_days", 0), ("peer_min_overlap_days", 1.5),
+                         ("include_saturday_cross_cover", "false"), ("peer_mode", "guess")]:
+        settings = deepcopy(DEFAULT_SETTINGS)
+        settings["rotations"]["Ward A"]["night_call"][field] = value
+        assert validate_settings(settings), (field, value)

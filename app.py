@@ -13,8 +13,9 @@ import streamlit as st
 
 from config import DEFAULT_SETTINGS, DIRECTIONS, FACULTY_DIRECTIONS, VERSION, load_settings, save_settings, settings_bytes, upgrade_settings, validate_settings
 from export import build_assignment_csv, build_excel
-from matching import match_ward_a, resolve_name
-from parsers import parse_qgenda, parse_resident_schedule, parse_team_schedule, read_tables
+from matching import resolve_name
+from night_matching import match_ward_a_with_nights as match_ward_a
+from parsers import parse_night_schedule, parse_qgenda, parse_resident_schedule, parse_team_schedule, read_tables
 from ui_imports import PROFILE_FIELDS, cell_text, combine_results, parse_with_profile, profile_choices
 
 
@@ -22,6 +23,13 @@ STEPS = ["1. Residents", "2. Teams", "3. QGenda", "4. Review & export"]
 KIND_LABELS = {"residents": "Resident schedule", "teams": "Team assignments", "qgenda": "QGenda schedules"}
 PARSERS = {"residents": parse_resident_schedule, "teams": parse_team_schedule, "qgenda": parse_qgenda}
 EMPTY_DATA = {"records": [], "issues": [], "meta": {}}
+NIGHT_TEAM_SERVICES = {"Night Gen Peds": "Gen Peds", "Night Subspecialty": "Subspecialty", "Night ED Admit": "Night ED Admit"}
+TEAM_CHOICES = ["Blue", "White"] + list(NIGHT_TEAM_SERVICES)
+
+
+def _night_team(value):
+    key = " ".join(str(value or "").split()).casefold()
+    return next((team for team in NIGHT_TEAM_SERVICES if team.casefold() == key), "")
 
 
 def _hash(value):
@@ -54,6 +62,8 @@ def initialize():
         except ValueError as exc:
             st.session_state.settings = deepcopy(DEFAULT_SETTINGS)
             st.session_state.settings_load_error = str(exc)
+    else:
+        st.session_state.settings = upgrade_settings(st.session_state.settings)
     defaults = {
         "settings_revision": 0,
         "workflow_step": 0,
@@ -115,6 +125,7 @@ def commit_settings(candidate, notice="Settings saved."):
 def parse_sources(kind):
     settings = st.session_state.settings
     results = []
+    night_results = []
     seen = set()
     for payload in st.session_state.source_payloads[kind]:
         if payload["sha256"] in seen:
@@ -136,12 +147,49 @@ def parse_sources(kind):
                 "message": f"Could not read this file: {exc}", "source": payload["name"],
             }]}
         result.setdefault("meta", {})["filename"] = payload["name"]
+        if kind == "teams":
+            try:
+                def night_parser(data, filename):
+                    return parse_night_schedule(data, filename, default_start=st.session_state.get("period_start"), default_end=st.session_state.get("period_end"))
+                night_result = parse_with_profile(payload, night_parser, profile, profile_name)
+            except Exception as exc:
+                night_result = {"records": [], "meta": {}, "issues": [{
+                    "severity": "error", "code": "NIGHT_IMPORT_FAILED", "person": "",
+                    "message": f"Could not read night assignments: {exc}", "source": payload["name"],
+                }]}
+            night_result.setdefault("meta", {})["filename"] = payload["name"]
+            # Row-table profiles may also be recognized by the day importer.
+            # Keep those duties only in the night stream.
+            result["records"] = [row for row in result.get("records", []) if not _night_team(row.get("team"))]
+            night_sheets = night_result.get("meta", {}).get("selected_sheets", [])
+            night_sources = {item.get("source", "") for item in night_result.get("records", []) + night_result.get("issues", []) if "/ row " in item.get("source", "")}
+            if night_result.get("records") or night_result.get("meta", {}).get("has_night_layout"):
+                result["issues"] = [item for item in result.get("issues", []) if not (
+                    any(f" / {sheet}" in item.get("source", "") for sheet in night_sheets if "night" in sheet.casefold() or "cross" in sheet.casefold())
+                    or (item.get("source") in night_sources and item.get("code") in {"incomplete_team_card", "invalid_team_row"})
+                    or (not result["records"] and item.get("code") == "unrecognized_team_format")
+                )]
+            for item in result.get("issues", []):
+                if item.get("code") == "unrelated_team_sheets_skipped":
+                    item["message"] = "Daytime team worksheets were read separately. Night assignments appear in the night preview below. Other rotations and setup worksheets are not used."
+            night_results.append(night_result)
         results.append(result)
     if kind == "residents":
         return results[0] if results else deepcopy(EMPTY_DATA)
     combined = combine_results(results)
     if kind == "teams":
-        combined["records"].extend(deepcopy(st.session_state.manual_teams))
+        night_combined = combine_results(night_results)
+        for record in deepcopy(st.session_state.manual_teams):
+            if record.get("team") in NIGHT_TEAM_SERVICES:
+                record["service"] = NIGHT_TEAM_SERVICES[record["team"]]
+                record.setdefault("assignment_kind", "night_ed_admit" if record["team"] == "Night ED Admit" else "night_team")
+                night_combined["records"].append(record)
+            else:
+                combined["records"].append(record)
+        combined["night_records"] = night_combined["records"]
+        combined["night_issues"] = night_combined["issues"]
+        combined["night_meta"] = night_combined["meta"]
+        combined["night_meta"]["has_night_layout"] = bool(night_combined["records"]) or any(item.get("has_night_layout") for item in night_combined["meta"].get("files", []))
     return combined
 
 
@@ -186,21 +234,35 @@ def render_uploader(kind, label, help_text):
 
 def render_import_summary(data, kind):
     records = data.get("records", [])
+    night_records = data.get("night_records", []) if kind == "teams" else []
     meta = data.get("meta", {})
     metas = meta.get("files", [meta])
     layouts = list(dict.fromkeys(item.get("layout", "") for item in metas if item.get("layout")))
-    if records:
-        st.success(f"Recognized {len(records):,} schedule rows.")
+    if records or night_records:
+        if kind == "teams":
+            st.success(f"Recognized {len(records):,} daytime and {len(night_records):,} night source rows.")
+        else:
+            st.success(f"Recognized {len(records):,} schedule rows.")
         if layouts:
             st.caption("Layout: " + ", ".join(layouts))
     elif st.session_state.source_payloads[kind]:
         st.warning("No usable rows were recognized. Check the import notes or create a column profile in Utilities.")
-    render_issues(data.get("issues", []), expanded=not bool(records))
+    render_issues(data.get("issues", []) + data.get("night_issues", []), expanded=not bool(records or night_records))
     schedule_notes = [note for item in metas for note in item.get("schedule_notes", [])]
     if schedule_notes:
         with st.expander("Source schedule notes"):
             st.caption("These notes are retained as written. They do not change the dated assignment rows automatically.")
             st.dataframe(pd.DataFrame(schedule_notes), hide_index=True, use_container_width=True)
+    if night_records:
+        with st.expander("Preview night assignments", expanded=False):
+            frame = pd.DataFrame(night_records)
+            preferred = ["resident_raw", "team", "assignment_kind", "start_date", "end_date", "notes", "source"]
+            st.dataframe(frame[[column for column in preferred if column in frame]], hide_index=True, use_container_width=True)
+        night_rule = st.session_state.settings["rotations"]["Ward A"].get("night_call", {})
+        if not night_rule.get("enabled", True):
+            st.caption("Night matching is disabled in Utilities. The uploaded night rows are retained for later use.")
+        elif not night_rule.get("include_saturday_cross_cover", False):
+            st.caption("Saturday cross-cover is currently off. Those source rows appear in the preview but are not used for matching. Enable them in Utilities when needed.")
     if not records:
         return
     with st.expander("Preview recognized rows", expanded=False):
@@ -276,7 +338,7 @@ def render_manual_teams(residents):
                 frame, num_rows="dynamic", hide_index=True, use_container_width=True,
                 column_config={
                     "Resident": st.column_config.SelectboxColumn("Resident", options=roster, required=True),
-                    "Team": st.column_config.SelectboxColumn("Team", options=["Blue", "White"], required=True),
+                    "Team": st.column_config.SelectboxColumn("Team", options=TEAM_CHOICES, required=True),
                     "Start date": st.column_config.DateColumn("Start date", format="MM/DD/YYYY", required=True),
                     "End date": st.column_config.DateColumn("End date", format="MM/DD/YYYY", required=True),
                 },
@@ -291,7 +353,7 @@ def render_manual_teams(residents):
                 try:
                     name, team = str(row["Resident"]).strip(), str(row["Team"]).strip()
                     start, end = _date(row["Start date"]), _date(row["End date"])
-                    if not name or team not in ("Blue", "White") or end < start:
+                    if not name or team not in TEAM_CHOICES or end < start:
                         raise ValueError("check the resident, team, and date order")
                     parsed.append({"resident_raw": name, "team": team, "start_date": start.isoformat(), "end_date": end.isoformat(), "source": "Manual team assignment", "source_row": int(index) + 1, "notes": str(row["Notes"]).strip()})
                 except (ValueError, TypeError):
@@ -306,7 +368,7 @@ def render_manual_teams(residents):
 
 
 def show_source_periods(teams, qgenda):
-    team_dates = [row[key] for row in teams.get("records", []) for key in ("start_date", "end_date") if row.get(key)]
+    team_dates = [row[key] for row in teams.get("records", []) + teams.get("night_records", []) for key in ("start_date", "end_date") if row.get(key)]
     q_dates = qgenda.get("meta", {}).get("assignment_dates", []) or [row["date"] for row in qgenda.get("records", []) if row.get("date")]
     if not team_dates or not q_dates:
         return
@@ -341,15 +403,18 @@ def render_review(residents, teams, qgenda):
     rule = settings["rotations"]["Ward A"]
     faculty_enabled = any(direction in FACULTY_DIRECTIONS for direction in rule.get("directions", DIRECTIONS))
     peer_enabled = "Resident evaluates resident" in rule.get("directions", DIRECTIONS)
-    if not teams.get("records"):
+    night_rule = rule.get("night_call", {})
+    if not teams.get("records") and not teams.get("night_records"):
         st.warning("No team assignments are available. Upload a team file or add dated manual assignments in the Teams step.")
     if faculty_enabled and not qgenda.get("records"):
         st.warning("No hospitalist assignments are available. Upload QGenda for attending evaluations. Resident-to-resident matches can still use the rotation and team schedules.")
     if faculty_enabled:
         show_source_periods(teams, qgenda)
-        st.caption(f"Attending evaluations: at least {rule['min_overlap_days']} shared scheduled day(s).")
+        st.caption(f"Daytime attending evaluations: at least {rule['min_overlap_days']} shared scheduled day(s).")
     if peer_enabled:
-        st.caption(f"Resident evaluations of residents: at least {rule.get('peer_min_overlap_days', 1)} shared scheduled day(s) on the same team. Both directions are included, with no self-evaluations. QGenda is not required for these matches.")
+        st.caption(f"Daytime resident evaluations of residents: at least {rule.get('peer_min_overlap_days', 1)} shared scheduled day(s) on the same team. Both directions are included, with no self-evaluations. QGenda is not required for these matches.")
+    if night_rule.get("enabled", True):
+        st.caption("Night call uses the Night Team and Night ED Admit dates and the configured hospitalist Night Call tasks. Night exposure thresholds are set separately in Utilities.")
     signature = source_signature(settings)
     if st.session_state.decisions_signature != signature:
         had_decisions = bool(st.session_state.decisions_signature)
@@ -369,14 +434,14 @@ def render_review(residents, teams, qgenda):
     for match in matches:
         st.session_state.decisions.setdefault(match["match_id"], {"include": match.get("status") == "Suggested", "notes": ""})
     metrics = st.columns(4)
-    metrics[0].metric("Residents in scope", len(result.get("coverage", [])))
+    metrics[0].metric("Residents in scope", result.get("stats", {}).get("resident_count", len(result.get("coverage", []))))
     metrics[1].metric("Suggested assignments", sum(item.get("status") == "Suggested" for item in matches))
     metrics[2].metric("Assignments to review", sum(item.get("status") != "Suggested" for item in matches))
     metrics[3].metric("Issues to review", len(important))
     if peer_enabled:
         st.caption(f"Resident-to-resident assignments: {result.get('stats', {}).get('resident_to_resident_count', 0)}. Minimum overlap settings are editable in Utilities.")
     if important:
-        st.warning("Some assignments need review. Their rows start unchecked, and the workbook includes the issues and coverage details.")
+        st.warning("Some assignments need review. Their rows start unchecked. The optional detailed workbook includes the issues and coverage details.")
     render_issues(issues, expanded=False)
     if matches:
         filter_columns = st.columns([2, 2, 1])
@@ -386,8 +451,9 @@ def render_review(residents, teams, qgenda):
             resident_names = sorted({item[field] for item in matches for field in ("resident", "peer_resident") if item.get(field)})
             residents_filter = st.multiselect("Resident", resident_names, key=f"filter_residents_{signature}", help="Shows assignments where the selected resident is either the evaluator or the person being evaluated.")
         with filter_columns[2]:
-            team_filter = st.selectbox("Team", ["All", "Blue", "White"], key=f"filter_team_{signature}")
-        visible = [item for item in matches if item["evaluation_direction"] in directions and (not residents_filter or any(item.get(field) in residents_filter for field in ("resident", "peer_resident"))) and (team_filter == "All" or team_filter in str(item.get("team", "")))]
+            team_names = sorted({part.strip() for item in matches for part in str(item.get("team", "")).split(",") if part.strip()})
+            team_filter = st.selectbox("Team", ["All"] + team_names, key=f"filter_team_{signature}")
+        visible = [item for item in matches if item["evaluation_direction"] in directions and (not residents_filter or any(item.get(field) in residents_filter for field in ("resident", "peer_resident"))) and (team_filter == "All" or team_filter in [part.strip() for part in str(item.get("team", "")).split(",")])]
         rows = []
         for item in visible:
             decision = st.session_state.decisions[item["match_id"]]
@@ -433,7 +499,7 @@ def render_review(residents, teams, qgenda):
     st.caption("Shared days describe scheduled exposure. Clinic and weekend notes are retained for review and are not treated as daily attendance exclusions.")
     source_notes = []
     seen_notes = set()
-    for item in teams.get("records", []):
+    for item in teams.get("records", []) + teams.get("night_records", []):
         if item.get("notes"):
             note = {"person": item.get("resident_raw", ""), "text": item["notes"], "source": item.get("source", "")}
             identity = tuple(note.values())
@@ -503,7 +569,7 @@ def render_workflow():
             st.button("Continue to team assignments", type="primary", on_click=go_step, args=(1,), disabled=not bool(st.session_state.get("period_start")))
     elif step == 1:
         st.subheader("Upload Ward A team assignments")
-        st.write("Upload the Blue and White team sheets for the selected block. Each resident needs a dated team assignment.")
+        st.write("Upload the wards workbook for the selected block. The app reads Blue, White, Night Team, and Night ED Admit assignments from the same file.")
         render_uploader("teams", "Team files", "Accepts the supplied team card layout or a table with Resident, Team, Start date, and End date columns. Multiple team files can be uploaded together.")
         teams = parse_sources("teams")
         render_import_summary(teams, "teams")
@@ -527,6 +593,9 @@ def render_workflow():
         current_rule = settings["rotations"]["Ward A"]
         mapped = current_rule.get("tasks", {})
         st.caption("Current task labels for Blue: " + ", ".join(mapped.get("Blue", [])) + ". White: " + ", ".join(mapped.get("White", [])) + ". Change these in Utilities.")
+        night_rule = current_rule.get("night_call", {})
+        if night_rule.get("enabled", True):
+            st.caption("Night call task labels: " + ", ".join(night_rule.get("task_labels", [])) + ". Each QGenda date identifies the night starting on that date.")
         st.button("Review assignments", type="primary", on_click=go_step, args=(3,))
     else:
         render_review(residents, teams, qgenda)
@@ -563,7 +632,7 @@ def render_rotation_rules(settings):
             minimum = st.number_input("Minimum shared days for attending evaluations", min_value=1, max_value=366, value=int(rule["min_overlap_days"]), step=1, help="The email does not set a Ward A threshold. The initial setting is one shared scheduled day.")
             peer_minimum = st.number_input("Minimum shared days for resident-to-resident evaluations", min_value=1, max_value=366, value=int(rule.get("peer_min_overlap_days", 1)), step=1, help="Both residents must be on Ward A and the same team on these dates. Each resident evaluates the other, with no self-evaluations.")
             directions = st.multiselect("Evaluation directions", DIRECTIONS, default=rule.get("directions", DIRECTIONS))
-            exclude_weekends = st.checkbox("Exclude Saturdays and Sundays from scheduled overlap", value=rule.get("exclude_weekends", False))
+            exclude_weekends = st.checkbox("Exclude Saturdays and Sundays from daytime overlap", value=rule.get("exclude_weekends", False))
             st.write("Additional assignments")
             st.caption("These assignments follow a rotation rule even when the attending does not appear on the matching QGenda dates.")
             fixed_rows = [{
@@ -577,6 +646,19 @@ def render_rotation_rules(settings):
                 column_config={"Enabled": st.column_config.CheckboxColumn("Enabled", default=True), "Team": st.column_config.SelectboxColumn("Team", options=["Blue", "White"], required=True), "Attending": st.column_config.TextColumn("Attending", required=True), FACULTY_DIRECTIONS[0]: st.column_config.CheckboxColumn(FACULTY_DIRECTIONS[0], default=True), FACULTY_DIRECTIONS[1]: st.column_config.CheckboxColumn(FACULTY_DIRECTIONS[1], default=True)},
                 key=f"fixed_assignments_{st.session_state.settings_revision}",
             )
+            st.divider()
+            st.write("Night call")
+            night_rule = rule.get("night_call", {})
+            night_enabled = st.checkbox("Include Ward A night call", value=night_rule.get("enabled", True))
+            night_aliases = st.text_area("Night rotation names in the resident schedule", "\n".join(night_rule.get("rotation_aliases", ["NH", "NO", "Nights", "Night Float", "Night ED Admit"])), help="Enter one exact rotation name per line. The supplied schedule uses NH, NO, and Night ED Admit.")
+            night_tasks = st.text_area("QGenda tasks for night call", "\n".join(night_rule.get("task_labels", ["Night Call", "Night Call 9p-7a"])))
+            night_minimum = st.number_input("Minimum shared nights for attending evaluations", min_value=1, max_value=366, value=int(night_rule.get("min_overlap_days", 1)), step=1)
+            night_peer_minimum = st.number_input("Minimum shared nights for resident-to-resident evaluations", min_value=1, max_value=366, value=int(night_rule.get("peer_min_overlap_days", 1)), step=1)
+            include_saturday = st.checkbox("Include Saturday night cross-cover", value=night_rule.get("include_saturday_cross_cover", False))
+            peer_modes = {"same_service": "Same night service", "all_night_team": "Everyone on the Night Team"}
+            current_peer_mode = night_rule.get("peer_mode", "same_service")
+            night_peer_mode = st.selectbox("Residents who evaluate each other at night", list(peer_modes), index=list(peer_modes).index(current_peer_mode) if current_peer_mode in peer_modes else 0, format_func=peer_modes.get, help="Same night service uses the Gen Peds and Subspecialty assignments listed in the wards workbook. Night ED Admit remains a separate assignment group.")
+            st.caption("The listed QGenda date is the night starting on that date. Daytime Blue and White assignments are not automatically assigned to night-call attendings.")
             submitted = st.form_submit_button("Save Ward A rules", type="primary")
         if submitted:
             fixed_assignments = []
@@ -586,6 +668,7 @@ def render_rotation_rules(settings):
                 fixed_assignments.append({"enabled": bool(item.get("Enabled", True)), "team": item.get("Team", ""), "attending": str(item.get("Attending", "")).strip(), "directions": [direction for direction in FACULTY_DIRECTIONS if bool(item.get(direction))]})
             candidate = deepcopy(settings)
             candidate["rotations"]["Ward A"].update({"enabled": enabled, "rotation_aliases": _lines(aliases), "tasks": {"Blue": _lines(blue_tasks), "White": _lines(white_tasks)}, "team_aliases": {"Blue": _lines(blue_aliases), "White": _lines(white_aliases)}, "ignored_tasks": _lines(ignored), "min_overlap_days": int(minimum), "peer_min_overlap_days": int(peer_minimum), "directions": directions, "exclude_weekends": exclude_weekends, "fixed_assignments": fixed_assignments})
+            candidate["rotations"]["Ward A"]["night_call"] = {**night_rule, "enabled": night_enabled, "rotation_aliases": _lines(night_aliases), "task_labels": _lines(night_tasks), "min_overlap_days": int(night_minimum), "peer_min_overlap_days": int(night_peer_minimum), "include_saturday_cross_cover": include_saturday, "peer_mode": night_peer_mode}
             if commit_settings(candidate):
                 st.rerun()
     with st.expander("Save a draft for another rotation"):
@@ -612,7 +695,7 @@ def render_name_mappings(settings):
     roster = sorted(set(residents.get("meta", {}).get("roster", []) or [item.get("resident", "") for item in residents.get("records", [])]))
     aliases = settings.get("name_aliases", {}).get("residents", {})
     unresolved = []
-    for raw in sorted({item.get("resident_raw", "") for item in teams.get("records", []) if item.get("resident_raw")}):
+    for raw in sorted({item.get("resident_raw", "") for item in teams.get("records", []) + teams.get("night_records", []) if item.get("resident_raw")}):
         result = resolve_name(raw, roster, aliases)
         if not result.get("canonical"):
             unresolved.append({"Source name": raw, "Candidates": ", ".join(result.get("candidates", []))})

@@ -227,6 +227,8 @@ def to_workbook_data(result, run_info, settings, decisions=None):
         missing_qgenda = row.get("missing_qgenda_dates", [])
         conflict = row.get("conflicting_team_dates", [])
         details = []
+        if row.get("shift") == "Night":
+            details.append("Night coverage: " + str(row.get("teams", "")))
         if missing_team:
             details.append("Missing team: " + ", ".join(map(str, missing_team)))
         if missing_qgenda:
@@ -256,20 +258,33 @@ def to_workbook_data(result, run_info, settings, decisions=None):
         ["Selected assignment rows", selected_count],
         ["Workbook view", run_info.get("view_mode", "Selected assignments")],
         ["Coverage complete", "Yes" if result.get("stats", {}).get("all_required_coverage_known") else "No. See Needs review and Coverage."],
-        ["Minimum faculty shared scheduled days", rule.get("min_overlap_days", 1)],
-        ["Minimum peer shared scheduled days", rule.get("peer_min_overlap_days", 1)],
+        ["Minimum daytime faculty shared days", rule.get("min_overlap_days", 1)],
+        ["Minimum daytime peer shared days", rule.get("peer_min_overlap_days", 1)],
         ["Minimum-day rule", "Prototype setting. Ward A minimum exposure has not been specified by the program."],
         ["Blue Team tasks", ", ".join(rule.get("tasks", {}).get("Blue", []))],
         ["White Team tasks", ", ".join(rule.get("tasks", {}).get("White", []))],
         ["Excluded task labels", ", ".join(rule.get("ignored_tasks", []))],
-        ["Weekend setting", "Exclude weekends" if rule.get("exclude_weekends") else "Include weekends within dated rotation and team assignments"],
-        ["Exposure definition", "Intersection of rotation dates, team dates, selected period, and attending dates. Clinic and weekend notes do not establish daily attendance and are not applied as exclusions."],
-        ["Peer exposure definition", "Intersection of both residents' Ward A dates and valid assignments to the same team within the selected period. QGenda coverage does not determine peer matches. Clinic and weekend notes are not applied as date exclusions."],
+        ["Daytime weekend setting", "Exclude weekends" if rule.get("exclude_weekends") else "Include weekends within dated rotation and team assignments"],
+        ["Daytime exposure definition", "Intersection of rotation dates, team dates, selected period, and attending dates. Clinic and weekend notes do not establish daily attendance and are not applied as exclusions."],
+        ["Daytime peer exposure definition", "Intersection of both residents' Ward A dates and valid assignments to the same team within the selected period. QGenda coverage does not determine peer matches. Clinic and weekend notes are not applied as date exclusions."],
         ["Peer pairing rule", "Each qualifying resident evaluates the other resident. Both directions are listed, self-evaluations are excluded, and duplicate dates count once. Residents on different teams or without overlapping dates are not matched."],
         ["Fixed assignment rule", "White Team fixed assignments are policy-based and do not require shared QGenda dates. Shared-day count is blank when no schedule overlap exists."],
         ["Identity matching", "Exact normalized names and saved aliases. Short or ambiguous names remain for review."],
-        ["Scope", "Ward A Rounders 1 and 2, plus resident evaluations of residents on the same team. Rounder 3, night coverage, and rotation evaluations are outside this version."],
+        ["Scope", "Ward A Rounders 1 and 2, configured hospitalist night call, and resident evaluations of residents on the same team. Rounder 3 and rotation evaluations are outside this version."],
     ])
+    night_rule = rule.get("night_call", {})
+    if night_rule:
+        rows.extend([
+            ["Night call enabled", "Yes" if night_rule.get("enabled", True) else "No"],
+            ["Night rotation names", ", ".join(night_rule.get("rotation_aliases", []))],
+            ["Night QGenda tasks", ", ".join(night_rule.get("task_labels", []))],
+            ["Night exposure definition", "Regular nights require both a recognized night rotation and a dated night team assignment within the selected period. Attending evaluations also require a mapped Night Call duty. Enabled Saturday cross-cover uses explicit dated assignments, even during another main rotation."],
+            ["Minimum nights for attending evaluations", night_rule.get("min_overlap_days", 1)],
+            ["Minimum nights for peer evaluations", night_rule.get("peer_min_overlap_days", 1)],
+            ["Saturday night cross-cover", "Included when explicitly dated" if night_rule.get("include_saturday_cross_cover") else "Not included"],
+            ["Night peer groups", "Everyone on the Night Team, with Night ED Admit kept separate" if night_rule.get("peer_mode") == "all_night_team" else "Same night service: Gen Peds, Subspecialty, or Night ED Admit"],
+            ["Night date convention", "The QGenda calendar date identifies the night starting on that date. A 9p-7a duty is counted once. Night assignments use their own dates and do not inherit the daytime weekend exclusion."],
+        ])
     for source in run_info.get("sources", []):
         if isinstance(source, dict):
             rows.append(["Source " + str(source.get("kind", "file")), source.get("name", "")])

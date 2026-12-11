@@ -8,10 +8,19 @@ from pathlib import Path
 import tempfile
 import unicodedata
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 FACULTY_DIRECTIONS = ["Resident evaluates faculty", "Faculty evaluates resident"]
 RESIDENT_TO_RESIDENT = "Resident evaluates resident"
 DIRECTIONS = FACULTY_DIRECTIONS + [RESIDENT_TO_RESIDENT]
+DEFAULT_NIGHT_CALL = {
+    "enabled": True,
+    "rotation_aliases": ["NH", "NO", "Nights", "Night Float", "Night ED Admit"],
+    "task_labels": ["Night Call", "Night Call 9p-7a"],
+    "min_overlap_days": 1,
+    "peer_min_overlap_days": 1,
+    "include_saturday_cross_cover": False,
+    "peer_mode": "same_service",
+}
 DEFAULT_SETTINGS = {
     "schema_version": 1,
     "rotations": {
@@ -31,6 +40,7 @@ DEFAULT_SETTINGS = {
                 {"team": "White", "attending": "Sabeen Habib", "directions": FACULTY_DIRECTIONS.copy(), "enabled": True}
             ],
             "exclude_weekends": False,
+            "night_call": deepcopy(DEFAULT_NIGHT_CALL),
         }
     },
     "name_aliases": {"residents": {}, "faculty": {}},
@@ -48,7 +58,7 @@ def settings_path():
 
 
 def upgrade_settings(settings):
-    """Add peer defaults to a version 0.1 settings copy without changing rules.
+    """Add peer and night defaults to older settings without changing rules.
 
     The new threshold also identifies settings that already include peer
     controls. Their saved direction choices, including disabled peers, stay
@@ -64,6 +74,12 @@ def upgrade_settings(settings):
         selected = rule.get("directions")
         if isinstance(selected, list) and selected and RESIDENT_TO_RESIDENT not in selected:
             selected.append(RESIDENT_TO_RESIDENT)
+    if isinstance(rule, dict):
+        if "night_call" not in rule:
+            rule["night_call"] = deepcopy(DEFAULT_NIGHT_CALL)
+        elif isinstance(rule["night_call"], dict):
+            for key, value in DEFAULT_NIGHT_CALL.items():
+                rule["night_call"].setdefault(key, deepcopy(value))
     return upgraded
 
 
@@ -97,6 +113,23 @@ def validate_settings(settings):
         selected = rule.get("directions")
         if not isinstance(selected, list) or not selected or any(v not in DIRECTIONS for v in selected):
             errors.append(f"{rotation}: select at least one supported evaluation direction.")
+        night = rule.get("night_call", DEFAULT_NIGHT_CALL)
+        if not isinstance(night, dict):
+            errors.append(f"{rotation}: night call rules must be an object.")
+        else:
+            for flag in ("enabled", "include_saturday_cross_cover"):
+                if not isinstance(night.get(flag, DEFAULT_NIGHT_CALL[flag]), bool):
+                    errors.append(f"{rotation}: night call {flag.replace('_', ' ')} must be true or false.")
+            for field in ("rotation_aliases", "task_labels"):
+                values = night.get(field, DEFAULT_NIGHT_CALL[field])
+                if not isinstance(values, list) or not values or any(not isinstance(v, str) or not v.strip() for v in values):
+                    errors.append(f"{rotation}: night call {field.replace('_', ' ')} must contain nonempty text labels.")
+            for field in ("min_overlap_days", "peer_min_overlap_days"):
+                value = night.get(field, 1)
+                if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 366:
+                    errors.append(f"{rotation}: night call {field.replace('_', ' ')} must be a whole number from 1 to 366.")
+            if night.get("peer_mode", "same_service") not in ("same_service", "all_night_team"):
+                errors.append(f"{rotation}: choose a supported night resident matching rule.")
         tasks = rule.get("tasks", {})
         team_aliases = rule.get("team_aliases", {})
         if not isinstance(tasks, dict) or not isinstance(team_aliases, dict):
