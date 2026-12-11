@@ -8,8 +8,10 @@ from pathlib import Path
 import tempfile
 import unicodedata
 
-VERSION = "0.1.0"
-DIRECTIONS = ["Resident evaluates faculty", "Faculty evaluates resident"]
+VERSION = "0.3.0"
+FACULTY_DIRECTIONS = ["Resident evaluates faculty", "Faculty evaluates resident"]
+RESIDENT_TO_RESIDENT = "Resident evaluates resident"
+DIRECTIONS = FACULTY_DIRECTIONS + [RESIDENT_TO_RESIDENT]
 DEFAULT_SETTINGS = {
     "schema_version": 1,
     "rotations": {
@@ -23,9 +25,10 @@ DEFAULT_SETTINGS = {
             },
             "ignored_tasks": ["Rounder 3", "Rounder 3 7a-7p"],
             "min_overlap_days": 1,
+            "peer_min_overlap_days": 1,
             "directions": DIRECTIONS.copy(),
             "fixed_assignments": [
-                {"team": "White", "attending": "Sabeen Habib", "directions": DIRECTIONS.copy(), "enabled": True}
+                {"team": "White", "attending": "Sabeen Habib", "directions": FACULTY_DIRECTIONS.copy(), "enabled": True}
             ],
             "exclude_weekends": False,
         }
@@ -42,6 +45,26 @@ def _key(value):
 def settings_path():
     base = Path(os.environ.get("WARD_A_DATA_DIR", str(Path(__file__).resolve().parent / "data")))
     return base / "settings.json"
+
+
+def upgrade_settings(settings):
+    """Add peer defaults to a version 0.1 settings copy without changing rules.
+
+    The new threshold also identifies settings that already include peer
+    controls. Their saved direction choices, including disabled peers, stay
+    unchanged on later loads.
+    """
+    upgraded = deepcopy(settings)
+    if not isinstance(upgraded, dict) or upgraded.get("schema_version") != 1:
+        return upgraded
+    rotations = upgraded.get("rotations")
+    rule = rotations.get("Ward A") if isinstance(rotations, dict) else None
+    if isinstance(rule, dict) and "peer_min_overlap_days" not in rule:
+        rule["peer_min_overlap_days"] = 1
+        selected = rule.get("directions")
+        if isinstance(selected, list) and selected and RESIDENT_TO_RESIDENT not in selected:
+            selected.append(RESIDENT_TO_RESIDENT)
+    return upgraded
 
 
 def validate_settings(settings):
@@ -68,6 +91,9 @@ def validate_settings(settings):
         minimum = rule.get("min_overlap_days")
         if isinstance(minimum, bool) or not isinstance(minimum, int) or not 1 <= minimum <= 366:
             errors.append(f"{rotation}: minimum shared scheduled days must be a whole number from 1 to 366.")
+        peer_minimum = rule.get("peer_min_overlap_days", 1)
+        if isinstance(peer_minimum, bool) or not isinstance(peer_minimum, int) or not 1 <= peer_minimum <= 366:
+            errors.append(f"{rotation}: minimum peer shared scheduled days must be a whole number from 1 to 366.")
         selected = rule.get("directions")
         if not isinstance(selected, list) or not selected or any(v not in DIRECTIONS for v in selected):
             errors.append(f"{rotation}: select at least one supported evaluation direction.")
@@ -105,8 +131,8 @@ def validate_settings(settings):
                     errors.append(f"{rotation}: choose Blue or White for each fixed assignment.")
                 if not str(item.get("attending", "")).strip():
                     errors.append(f"{rotation}: each enabled fixed assignment needs an attending.")
-                if not item.get("directions") or any(v not in DIRECTIONS for v in item.get("directions", [])):
-                    errors.append(f"{rotation}: each fixed assignment needs an evaluation direction.")
+                if not item.get("directions") or any(v not in FACULTY_DIRECTIONS for v in item.get("directions", [])):
+                    errors.append(f"{rotation}: each fixed attending assignment needs a faculty evaluation direction.")
     aliases = settings.get("name_aliases", {})
     if not isinstance(aliases, dict):
         errors.append("Name aliases must be an object.")
@@ -175,6 +201,7 @@ def load_settings():
         settings = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"Could not read saved settings: {exc}") from exc
+    settings = upgrade_settings(settings)
     errors = validate_settings(settings)
     if errors:
         raise ValueError("Saved settings need correction. " + " ".join(errors))

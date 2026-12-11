@@ -1,0 +1,123 @@
+# Ward A Evaluation Matcher
+
+Version 0.3.0
+
+This Streamlit app prepares a line-by-line evaluation assignment worksheet from resident rotations, dated team assignments, and hospitalist schedules. Ward A includes resident evaluations of faculty, faculty evaluations of residents, and resident evaluations of other residents.
+
+## Start the app
+
+Use Python 3.11 or newer. Extract the entire ZIP, including the templates folder. From the extracted folder, run:
+
+```bash
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
+```
+
+For Streamlit Community Cloud, put the extracted files in a repository and select `app.py` as the main file. Include the entire templates folder. The simple export uses `templates/simple_assignment_workbook.xlsx`, and the optional detailed export uses `templates/assignment_workbook.xlsx`. Installation and publishing are not performed by this package.
+
+## The matching workflow
+
+1. Upload the full resident schedule and select the block. The supplied annual schedule is recognized, including continuation rows and partial-block rotations.
+2. Upload the wards workbook. When it contains Blue Team and White Team worksheets, those are selected automatically. Other rotations, nights, and setup worksheets are listed as skipped. You can also upload separate team files or add dated manual assignments.
+3. Upload the matching hospitalist QGenda export for attending evaluations. The supplied Calendar By Staff layout is recognized. More than one file can be loaded if the period spans exports. When only resident-to-resident evaluations are enabled, the app can proceed directly from Teams to Review.
+4. Review the assignments and download Excel. Include controls which rows are exported. Notes are kept with stable evaluator, person-to-evaluate, and direction identifiers. Filters change the display without changing which rows are selected. The Resident filter finds either resident in a resident-to-resident assignment.
+
+Changing a source, date, or matching rule recalculates the results and clears old review selections and notes. This prevents an earlier review from being applied to a different run.
+
+## Initial Ward A rules
+
+| Setting | Initial value |
+| --- | --- |
+| Resident rotation names | Ward A, Ward A Intern, Ward A Sr, Ward A Senior |
+| Blue Team | Rounder 1 |
+| White Team | Rounder 2 |
+| Rounder 3 | Excluded |
+| Minimum overlap for attending evaluations | One shared scheduled day |
+| Minimum overlap for resident-to-resident evaluations | One shared scheduled day on the same team |
+| Extra White Team assignment | Sabeen Habib |
+| Evaluation directions | Resident evaluates faculty, faculty evaluates resident, and resident evaluates resident |
+| Weekends | Included within dated assignments |
+
+Both minimum-day settings are provisional and can be changed independently. Emma's email does not specify a Ward A minimum. The Emergency Medicine requirement to work together more than once has not been applied to Ward A.
+
+The additional White Team assignment comes from Emma's email. It is a policy-based assignment, so the shared-day count stays blank when that attending has no matching QGenda dates.
+
+## What the matcher checks
+
+A scheduled attending match requires the same date to appear in the resident's Ward A interval, the resident's Blue or White team interval, the selected evaluation period, and the attending's mapped QGenda duty. Each calendar day counts once. Duplicate copies of a duty do not increase the overlap.
+
+Resident-to-resident matches require both residents to have recognized Ward A rotation dates and dated assignments to the same team on the same days. Blue residents match with Blue residents, and White residents match with White residents. Each qualifying pair creates two assignments, one in each direction. Residents never evaluate themselves. Residents who serve on the same team in different parts of the block do not match unless their dates overlap. No PGY or supervisory-role restriction is applied.
+
+Resident-to-resident matches do not use QGenda. Missing attending coverage cannot invalidate otherwise complete resident-to-resident matches. Missing or conflicting rotation/team dates for either resident still require review. Shared dates are counted once even when a pair changes teams together or source rows are duplicated.
+
+The app handles split blocks and a change of team within a block. Conflicting teams, conflicting duties, missing dates, malformed source rows, and unresolved names stay visible for review. Rounder 1 is not confused with Rounder 10. Calendar padding is not treated as attending coverage.
+
+The name matcher recognizes complete names in either First Last or Last, First format. Abbreviations and alternate spellings use saved name mappings. Similar full names remain distinct. A resident missing from a White Team file is not assumed to be on Blue Team.
+
+Rows with incomplete information required for that evaluation direction start unchecked. They can be inspected, annotated, and included after review. A scheduled pair on known dates may still need review because the full assignment list could be incomplete. Attending coverage and resident-to-resident coverage are assessed separately.
+
+Clinic, weekend, and QGenda footer notes are retained for review. They do not automatically change daily attendance. This version measures scheduled overlap, not verified clinical contact. Explicit overlapping rotation intervals are withheld for review.
+
+## Utilities
+
+The sidebar Utilities section can change:
+
+- Rotation names, team names, and QGenda task labels.
+- Separate minimum shared scheduled days for attending and resident-to-resident evaluations, and the enabled evaluation directions.
+- Additional fixed attending assignments.
+- Resident and attending name mappings.
+- Column profiles for unfamiliar rectangular exports.
+- Saved draft rules for future rotations.
+
+A new rotation draft does not activate a matcher for that rotation. Its matching logic still needs to be implemented and checked.
+
+An import profile records a worksheet, a header row, and the columns that represent each required field. It can recognize a column after its position changes if its header remains the same. A different calendar or card layout may need a new parser. PDF, image, and legacy XLS inputs are outside this version.
+
+## Excel output
+
+Download Excel produces a simple workbook with one row per selected assignment. It has four columns: Rotation, Team, the person completing the evaluation, and the person being evaluated. Rows are sorted by team and then by name.
+
+| Worksheet | Purpose |
+| --- | --- |
+| Residents evaluate faculty | One row per resident-attending pair in this direction |
+| Faculty evaluate residents | One row per pair in the reciprocal direction |
+| Residents evaluate residents | One row for each resident evaluating another resident on the same team |
+
+The simple workbook has filters and frozen headings. It does not include shared-day counts, matching reasons, source details, settings, or review worksheets. A short note identifies assignments still awaiting review in the app. Unchecked assignments stay out of the list.
+
+The collapsed Detailed downloads section provides the full report and a detailed CSV when needed. The detailed workbook retains the original assignment columns plus Needs review, Match detail, Peer match detail, Coverage, and Run settings worksheets. Use those reports to trace a match or investigate a missing assignment. Review notes remain available in the app and detailed report.
+
+The workbook and CSV are assignment lists for manual entry into New Innovations. They are not a verified New Innovations import format. A direct import can be added after the required New Innovations template and identifiers are supplied.
+
+Excel is a snapshot of one run. Changes to source schedules or rules require a new run in the app. Editing the workbook does not update the app's settings.
+
+## Settings and sessions
+
+Utilities saves settings to `data/settings.json` by default. Set `WARD_A_DATA_DIR` to a persistent directory if your deployment provides one. Use Download settings to keep a backup and restore it through Utilities when needed.
+
+Settings from version 0.1 are upgraded when loaded or restored. Existing rules and mappings are retained. Resident-to-resident evaluations are added with a one-day minimum. Once the new setting exists, the app preserves your selected directions and threshold, including a decision to disable resident-to-resident evaluations. Settings continue to use schema version 1.
+
+Settings survive app restarts only when the host retains that directory. Streamlit Community Cloud storage can reset during deployment or host restarts, so a downloaded settings backup is the portable copy. This version does not connect to an external archive.
+
+Uploaded schedules and review selections are held in the current browser session. Reloading the browser can require re-uploading them. The app does not send evaluations or write to New Innovations.
+
+## First validation
+
+The supplied annual schedule, combined Block 6 wards workbook, and Block 6 hospitalist export were parsed. Blue and White worksheets were selected automatically. The original White-only CSV and the hospitalist calendar from the adjacent block were also checked to verify the date mismatch behavior.
+
+Targeted automated checks cover date boundaries, year rollover, names, aliases, duplicate rows, team conflicts, missing coverage, fixed assignments, evaluation directions, footer notes, and workbook output. Resident-to-resident checks cover same-team overlap, reciprocal assignments, self-exclusion, team changes, independent thresholds, and independence from attending coverage. Streamlit AppTest checks covered navigation, settings, review controls, and download preparation. Include selections and notes were checked across reruns, filters, and changed input dates.
+
+For the next operational check, compare one completed block with Emma's prior assignment list. Decide the intended minimum exposure and how weekend coverage and partial clinic days should affect matches before using a whole block's output for routine assignment.
+
+## Tests
+
+The source package includes tests with fictional examples. To run them:
+
+```bash
+python -m pip install pytest
+python -m pytest -q tests
+```
+
+## Next modules
+
+Resident-to-rotation evaluations, night coverage, ED Admit, Ward B, and the other rotations in the original email are not implemented in version 0.3.0. The settings structure leaves room to add each rotation and its rules separately.

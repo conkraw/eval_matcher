@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 
-from config import DEFAULT_SETTINGS, DIRECTIONS, VERSION, load_settings, save_settings, settings_bytes, validate_settings
+from config import DEFAULT_SETTINGS, DIRECTIONS, FACULTY_DIRECTIONS, VERSION, load_settings, save_settings, settings_bytes, upgrade_settings, validate_settings
 from export import build_assignment_csv, build_excel
 from matching import match_ward_a, resolve_name
 from parsers import parse_qgenda, parse_resident_schedule, parse_team_schedule, read_tables
@@ -337,14 +337,19 @@ def render_review(residents, teams, qgenda):
     if not st.session_state.get("period_start") or not st.session_state.get("period_end"):
         st.info("Choose the evaluation block and both dates in the Residents step.")
         return
-    if not teams.get("records"):
-        st.warning("No team assignments are available. Upload a team file or add dated manual assignments in the Teams step.")
-    if not qgenda.get("records"):
-        st.warning("No hospitalist assignments are available. Upload a QGenda schedule in the QGenda step.")
-    show_source_periods(teams, qgenda)
     settings = st.session_state.settings
     rule = settings["rotations"]["Ward A"]
-    st.caption(f"Minimum overlap: {rule['min_overlap_days']} shared scheduled day(s). This Ward A threshold is editable in Utilities.")
+    faculty_enabled = any(direction in FACULTY_DIRECTIONS for direction in rule.get("directions", DIRECTIONS))
+    peer_enabled = "Resident evaluates resident" in rule.get("directions", DIRECTIONS)
+    if not teams.get("records"):
+        st.warning("No team assignments are available. Upload a team file or add dated manual assignments in the Teams step.")
+    if faculty_enabled and not qgenda.get("records"):
+        st.warning("No hospitalist assignments are available. Upload QGenda for attending evaluations. Resident-to-resident matches can still use the rotation and team schedules.")
+    if faculty_enabled:
+        show_source_periods(teams, qgenda)
+        st.caption(f"Attending evaluations: at least {rule['min_overlap_days']} shared scheduled day(s).")
+    if peer_enabled:
+        st.caption(f"Resident evaluations of residents: at least {rule.get('peer_min_overlap_days', 1)} shared scheduled day(s) on the same team. Both directions are included, with no self-evaluations. QGenda is not required for these matches.")
     signature = source_signature(settings)
     if st.session_state.decisions_signature != signature:
         had_decisions = bool(st.session_state.decisions_signature)
@@ -368,6 +373,8 @@ def render_review(residents, teams, qgenda):
     metrics[1].metric("Suggested assignments", sum(item.get("status") == "Suggested" for item in matches))
     metrics[2].metric("Assignments to review", sum(item.get("status") != "Suggested" for item in matches))
     metrics[3].metric("Issues to review", len(important))
+    if peer_enabled:
+        st.caption(f"Resident-to-resident assignments: {result.get('stats', {}).get('resident_to_resident_count', 0)}. Minimum overlap settings are editable in Utilities.")
     if important:
         st.warning("Some assignments need review. Their rows start unchecked, and the workbook includes the issues and coverage details.")
     render_issues(issues, expanded=False)
@@ -376,16 +383,17 @@ def render_review(residents, teams, qgenda):
         with filter_columns[0]:
             directions = st.multiselect("Evaluation direction", list(dict.fromkeys(item["evaluation_direction"] for item in matches)), default=list(dict.fromkeys(item["evaluation_direction"] for item in matches)), key=f"filter_directions_{signature}")
         with filter_columns[1]:
-            residents_filter = st.multiselect("Resident", sorted({item["resident"] for item in matches}), key=f"filter_residents_{signature}")
+            resident_names = sorted({item[field] for item in matches for field in ("resident", "peer_resident") if item.get(field)})
+            residents_filter = st.multiselect("Resident", resident_names, key=f"filter_residents_{signature}", help="Shows assignments where the selected resident is either the evaluator or the person being evaluated.")
         with filter_columns[2]:
             team_filter = st.selectbox("Team", ["All", "Blue", "White"], key=f"filter_team_{signature}")
-        visible = [item for item in matches if item["evaluation_direction"] in directions and (not residents_filter or item["resident"] in residents_filter) and (team_filter == "All" or team_filter in str(item.get("team", "")))]
+        visible = [item for item in matches if item["evaluation_direction"] in directions and (not residents_filter or any(item.get(field) in residents_filter for field in ("resident", "peer_resident"))) and (team_filter == "All" or team_filter in str(item.get("team", "")))]
         rows = []
         for item in visible:
             decision = st.session_state.decisions[item["match_id"]]
             rows.append({
                 "match_id": item["match_id"], "Include": bool(decision["include"]),
-                "Resident": item["resident"], "Attending": item["attending"], "Team": item.get("team", ""),
+                "Evaluator": item["evaluator"], "Person to evaluate": item["evaluatee"], "Team": item.get("team", ""),
                 "Direction": item["evaluation_direction"], "Shared days": item.get("shared_days"),
                 "Reason": item.get("reason", ""), "Status": item.get("status", ""), "Notes": decision.get("notes", ""),
             })
@@ -393,7 +401,7 @@ def render_review(residents, teams, qgenda):
             filter_hash = _hash(json.dumps([directions, residents_filter, team_filter]).encode())[:10]
             edited = st.data_editor(
                 pd.DataFrame(rows), hide_index=True, use_container_width=True,
-                disabled=["match_id", "Resident", "Attending", "Team", "Direction", "Shared days", "Reason", "Status"],
+                disabled=["match_id", "Evaluator", "Person to evaluate", "Team", "Direction", "Shared days", "Reason", "Status"],
                 column_config={"match_id": None, "Include": st.column_config.CheckboxColumn("Include"), "Shared days": st.column_config.NumberColumn("Shared days", format="%d"), "Notes": st.column_config.TextColumn("Notes", width="medium")},
                 key=f"review_editor_{signature}_{filter_hash}",
             )
@@ -411,11 +419,17 @@ def render_review(residents, teams, qgenda):
             st.dataframe(pd.DataFrame(coverage), hide_index=True, use_container_width=True)
         else:
             st.write("No Ward A residents were found in the selected period.")
-    with st.expander("Dates supporting each match"):
+    with st.expander("Dates supporting attending matches"):
         if result.get("evidence"):
             st.dataframe(pd.DataFrame(result["evidence"]), hide_index=True, use_container_width=True)
         else:
             st.write("No overlapping scheduled dates are available.")
+    if peer_enabled:
+        with st.expander("Dates supporting resident-to-resident matches"):
+            if result.get("peer_evidence"):
+                st.dataframe(pd.DataFrame(result["peer_evidence"]), hide_index=True, use_container_width=True)
+            else:
+                st.write("No shared team dates are available for resident-to-resident matches.")
     st.caption("Shared days describe scheduled exposure. Clinic and weekend notes are retained for review and are not treated as daily attendance exclusions.")
     source_notes = []
     seen_notes = set()
@@ -443,16 +457,23 @@ def render_review(residents, teams, qgenda):
         "source_notes": source_notes,
     }
     st.subheader("Download assignments")
-    st.caption("Excel is an assignment worksheet for entry into New Innovations. It includes separate evaluation directions, supporting dates, and items to review.")
+    st.caption("The Excel file contains only selected assignments. Each row shows the rotation, team, who evaluates, and who they evaluate. Dates, matching reasons, and review details remain in the app.")
+    filename = f"Ward_A_Evaluations_{st.session_state.period_start}_to_{st.session_state.period_end}"
     try:
         workbook = build_excel(result, run_info, settings, st.session_state.decisions)
-        csv_data = build_assignment_csv(result, st.session_state.decisions)
-        filename = f"Ward_A_Evaluations_{st.session_state.period_start}_to_{st.session_state.period_end}"
-        left, right = st.columns(2)
-        left.download_button("Download Excel workbook", workbook, file_name=filename + ".xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", use_container_width=True)
-        right.download_button("Download assignment CSV", csv_data, file_name=filename + ".csv", mime="text/csv", use_container_width=True)
+        st.download_button("Download Excel", workbook, file_name=filename + ".xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", use_container_width=True)
     except Exception as exc:
         st.error(f"The download could not be prepared: {exc}")
+    with st.expander("Detailed downloads", expanded=False):
+        st.caption("Optional reports with shared dates, matching reasons, review items, and source details.")
+        try:
+            detailed_workbook = build_excel(result, run_info, settings, st.session_state.decisions, detailed=True)
+            csv_data = build_assignment_csv(result, st.session_state.decisions)
+            left, right = st.columns(2)
+            left.download_button("Download detailed Excel", detailed_workbook, file_name=filename + "_Detailed.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+            right.download_button("Download detailed CSV", csv_data, file_name=filename + "_Detailed.csv", mime="text/csv", use_container_width=True)
+        except Exception as exc:
+            st.error(f"The detailed download could not be prepared: {exc}")
 
 
 def render_workflow():
@@ -461,7 +482,7 @@ def render_workflow():
     teams = parse_sources("teams")
     qgenda = parse_sources("qgenda")
     st.title("Ward A Evaluation Matcher")
-    st.caption("Prepare resident and attending evaluation assignments from the rotation, team, and hospitalist schedules.")
+    st.caption("Prepare attending and resident-to-resident evaluations from the rotation, team, and hospitalist schedules.")
     step = st.session_state.workflow_step
     columns = st.columns(4)
     for index, label in enumerate(STEPS):
@@ -489,10 +510,16 @@ def render_workflow():
         st.caption("Rotation dates define scheduled exposure. Clinic and weekend notes are shown for review and do not change those dates.")
         render_manual_teams(residents)
         st.caption("A resident missing from the White Team file is not assumed to be on Blue Team.")
-        st.button("Continue to QGenda schedules", type="primary", on_click=go_step, args=(2,))
+        faculty_enabled = any(direction in FACULTY_DIRECTIONS for direction in settings["rotations"]["Ward A"].get("directions", DIRECTIONS))
+        if faculty_enabled:
+            st.button("Continue to QGenda schedules", type="primary", on_click=go_step, args=(2,))
+        else:
+            st.caption("Only resident-to-resident evaluations are enabled. The rotation and team schedules are sufficient.")
+            st.button("Review resident evaluations", type="primary", on_click=go_step, args=(3,))
     elif step == 2:
         st.subheader("Upload the hospitalist QGenda schedule")
         st.write("Upload the calendar export for the same dates as the resident and team schedules.")
+        st.caption("QGenda is used for attending evaluations. Resident-to-resident evaluations use shared rotation and team dates.")
         render_uploader("qgenda", "QGenda files", "Accepts the supplied Calendar By Staff XLSX or CSV, plus a table with Date, Staff, and Task columns.")
         qgenda = parse_sources("qgenda")
         render_import_summary(qgenda, "qgenda")
@@ -533,20 +560,21 @@ def render_rotation_rules(settings):
                 white_tasks = st.text_area("QGenda tasks for White", "\n".join(rule["tasks"]["White"]))
                 white_aliases = st.text_area("Names used for White Team", "\n".join(rule["team_aliases"]["White"]))
             ignored = st.text_area("QGenda tasks to ignore", "\n".join(rule.get("ignored_tasks", [])))
-            minimum = st.number_input("Minimum shared scheduled days", min_value=1, max_value=366, value=int(rule["min_overlap_days"]), step=1, help="The email does not set a Ward A threshold. The first version starts at one shared scheduled day.")
+            minimum = st.number_input("Minimum shared days for attending evaluations", min_value=1, max_value=366, value=int(rule["min_overlap_days"]), step=1, help="The email does not set a Ward A threshold. The initial setting is one shared scheduled day.")
+            peer_minimum = st.number_input("Minimum shared days for resident-to-resident evaluations", min_value=1, max_value=366, value=int(rule.get("peer_min_overlap_days", 1)), step=1, help="Both residents must be on Ward A and the same team on these dates. Each resident evaluates the other, with no self-evaluations.")
             directions = st.multiselect("Evaluation directions", DIRECTIONS, default=rule.get("directions", DIRECTIONS))
             exclude_weekends = st.checkbox("Exclude Saturdays and Sundays from scheduled overlap", value=rule.get("exclude_weekends", False))
             st.write("Additional assignments")
             st.caption("These assignments follow a rotation rule even when the attending does not appear on the matching QGenda dates.")
             fixed_rows = [{
                 "Enabled": item.get("enabled", True), "Team": item.get("team", "White"), "Attending": item.get("attending", ""),
-                "Resident evaluates faculty": DIRECTIONS[0] in item.get("directions", []),
-                "Faculty evaluates resident": DIRECTIONS[1] in item.get("directions", []),
+                "Resident evaluates faculty": FACULTY_DIRECTIONS[0] in item.get("directions", []),
+                "Faculty evaluates resident": FACULTY_DIRECTIONS[1] in item.get("directions", []),
             } for item in rule.get("fixed_assignments", [])]
             fixed = st.data_editor(
-                pd.DataFrame(fixed_rows, columns=["Enabled", "Team", "Attending"] + DIRECTIONS),
+                pd.DataFrame(fixed_rows, columns=["Enabled", "Team", "Attending"] + list(FACULTY_DIRECTIONS)),
                 num_rows="dynamic", hide_index=True, use_container_width=True,
-                column_config={"Enabled": st.column_config.CheckboxColumn("Enabled", default=True), "Team": st.column_config.SelectboxColumn("Team", options=["Blue", "White"], required=True), "Attending": st.column_config.TextColumn("Attending", required=True), DIRECTIONS[0]: st.column_config.CheckboxColumn(DIRECTIONS[0], default=True), DIRECTIONS[1]: st.column_config.CheckboxColumn(DIRECTIONS[1], default=True)},
+                column_config={"Enabled": st.column_config.CheckboxColumn("Enabled", default=True), "Team": st.column_config.SelectboxColumn("Team", options=["Blue", "White"], required=True), "Attending": st.column_config.TextColumn("Attending", required=True), FACULTY_DIRECTIONS[0]: st.column_config.CheckboxColumn(FACULTY_DIRECTIONS[0], default=True), FACULTY_DIRECTIONS[1]: st.column_config.CheckboxColumn(FACULTY_DIRECTIONS[1], default=True)},
                 key=f"fixed_assignments_{st.session_state.settings_revision}",
             )
             submitted = st.form_submit_button("Save Ward A rules", type="primary")
@@ -555,9 +583,9 @@ def render_rotation_rules(settings):
             for item in fixed.fillna("").to_dict("records"):
                 if not str(item.get("Attending", "")).strip() and not item.get("Team"):
                     continue
-                fixed_assignments.append({"enabled": bool(item.get("Enabled", True)), "team": item.get("Team", ""), "attending": str(item.get("Attending", "")).strip(), "directions": [direction for direction in DIRECTIONS if bool(item.get(direction))]})
+                fixed_assignments.append({"enabled": bool(item.get("Enabled", True)), "team": item.get("Team", ""), "attending": str(item.get("Attending", "")).strip(), "directions": [direction for direction in FACULTY_DIRECTIONS if bool(item.get(direction))]})
             candidate = deepcopy(settings)
-            candidate["rotations"]["Ward A"].update({"enabled": enabled, "rotation_aliases": _lines(aliases), "tasks": {"Blue": _lines(blue_tasks), "White": _lines(white_tasks)}, "team_aliases": {"Blue": _lines(blue_aliases), "White": _lines(white_aliases)}, "ignored_tasks": _lines(ignored), "min_overlap_days": int(minimum), "directions": directions, "exclude_weekends": exclude_weekends, "fixed_assignments": fixed_assignments})
+            candidate["rotations"]["Ward A"].update({"enabled": enabled, "rotation_aliases": _lines(aliases), "tasks": {"Blue": _lines(blue_tasks), "White": _lines(white_tasks)}, "team_aliases": {"Blue": _lines(blue_aliases), "White": _lines(white_aliases)}, "ignored_tasks": _lines(ignored), "min_overlap_days": int(minimum), "peer_min_overlap_days": int(peer_minimum), "directions": directions, "exclude_weekends": exclude_weekends, "fixed_assignments": fixed_assignments})
             if commit_settings(candidate):
                 st.rerun()
     with st.expander("Save a draft for another rotation"):
@@ -695,7 +723,7 @@ def render_backups(settings):
     uploaded = st.file_uploader("Restore a settings backup", type=["json"], key="restore_settings_file")
     if uploaded:
         try:
-            candidate = json.loads(uploaded.getvalue().decode("utf-8-sig"))
+            candidate = upgrade_settings(json.loads(uploaded.getvalue().decode("utf-8-sig")))
             errors = validate_settings(candidate)
             if errors:
                 for error in errors:
@@ -708,7 +736,7 @@ def render_backups(settings):
         except (UnicodeError, json.JSONDecodeError, TypeError) as exc:
             st.error(f"This settings file could not be read: {exc}")
     with st.expander("Reset settings"):
-        st.caption("This replaces the saved rules, mappings, and import profiles with the first-version defaults.")
+        st.caption("This replaces the saved rules, mappings, and import profiles with the current defaults.")
         if st.button("Restore default settings"):
             if commit_settings(deepcopy(DEFAULT_SETTINGS), "Default settings restored."):
                 st.rerun()
@@ -737,7 +765,7 @@ def main():
     initialize()
     with st.sidebar:
         st.header("Evaluation Matcher")
-        st.caption(f"Ward A first version {VERSION}")
+        st.caption(f"Ward A version {VERSION}")
         st.radio("Menu", ["Match evaluations", "Utilities"], key="nav")
         st.divider()
         st.write("Current inputs")
@@ -747,7 +775,7 @@ def main():
         if st.session_state.manual_teams:
             st.caption(f"Manual team rows: {len(st.session_state.manual_teams)}")
         st.divider()
-        st.caption("Resident-to-resident and rotation evaluations will be added as separate matching rules.")
+        st.caption("Ward A resident-to-resident evaluations use overlapping dates on the same team. Rotation evaluations can be added separately.")
     if st.session_state.get("settings_load_error"):
         st.error(st.session_state.settings_load_error)
         st.info("Open Utilities and restore a valid settings backup or the default settings before matching.")

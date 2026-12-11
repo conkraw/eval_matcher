@@ -9,13 +9,18 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 import hashlib
+from itertools import combinations
 import re
 import unicodedata
+
+from config import upgrade_settings
 
 
 RESIDENT_TO_FACULTY = "Resident evaluates faculty"
 FACULTY_TO_RESIDENT = "Faculty evaluates resident"
-DIRECTIONS = (RESIDENT_TO_FACULTY, FACULTY_TO_RESIDENT)
+RESIDENT_TO_RESIDENT = "Resident evaluates resident"
+FACULTY_DIRECTIONS = (RESIDENT_TO_FACULTY, FACULTY_TO_RESIDENT)
+DIRECTIONS = FACULTY_DIRECTIONS + (RESIDENT_TO_RESIDENT,)
 
 
 def _text(value):
@@ -186,6 +191,11 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
     issues = []
     issue_keys = set()
     source_errors = []
+    settings = upgrade_settings(settings or {})
+    rotation = settings.get("rotations", {}).get("Ward A", {})
+    directions = [item for item in rotation.get("directions", list(DIRECTIONS)) if item in DIRECTIONS]
+    faculty_directions = [item for item in directions if item in FACULTY_DIRECTIONS]
+    peers_enabled = RESIDENT_TO_RESIDENT in directions
 
     def issue(severity, code, person, message, source=""):
         item = {"severity": severity, "code": code, "person": person or "", "message": message, "source": source or ""}
@@ -195,17 +205,21 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
             issue_keys.add(key)
 
     for data, source_name in ((resident_data, "Resident rotation schedule"), (team_data, "Ward A team assignments"), (qgenda_data, "QGenda schedule")):
+        if source_name == "QGenda schedule" and not faculty_directions:
+            continue
         for source_issue in (data or {}).get("issues", []):
             item = _coerce_issue(source_issue, source_name)
             issue(**item)
             if item["severity"] == "error":
                 source_errors.append((source_name, item))
 
-    def result(matches=None, evidence=None, coverage=None):
+    def result(matches=None, evidence=None, coverage=None, peer_evidence=None):
         matches, evidence, coverage = matches or [], evidence or [], coverage or []
+        peer_evidence = peer_evidence or []
         return {
             "matches": matches,
             "evidence": evidence,
+            "peer_evidence": peer_evidence,
             "issues": issues,
             "coverage": coverage,
             "stats": {
@@ -215,12 +229,16 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
                 "needs_review_count": sum(row["status"] == "Needs review" for row in matches),
                 "resident_to_faculty_count": sum(row["evaluation_direction"] == RESIDENT_TO_FACULTY for row in matches),
                 "faculty_to_resident_count": sum(row["evaluation_direction"] == FACULTY_TO_RESIDENT for row in matches),
-                "unique_pairs": len({(row["resident"], row["attending"]) for row in matches}),
+                "resident_to_resident_count": sum(row["evaluation_direction"] == RESIDENT_TO_RESIDENT for row in matches),
+                "unique_pairs": len({(row["resident"], row["attending"]) for row in matches if row["evaluation_direction"] in FACULTY_DIRECTIONS}),
+                "unique_peer_pairs": len({tuple(sorted((row["evaluator"], row["evaluatee"]))) for row in matches if row["evaluation_direction"] == RESIDENT_TO_RESIDENT}),
                 "evidence_days": len(evidence),
+                "peer_evidence_days": len(peer_evidence),
                 "residents_needing_review": sum(row["status"] == "Needs review" for row in coverage),
                 "error_count": sum(item["severity"] == "error" for item in issues),
                 "warning_count": sum(item["severity"] == "warning" for item in issues),
                 "all_required_coverage_known": bool(coverage) and all(row["status"] == "Suggested" for row in coverage),
+                "all_peer_coverage_known": peers_enabled and bool(coverage) and all(row["peer_status"] == "Suggested" for row in coverage),
             },
         }
 
@@ -229,8 +247,6 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
         issue("error", "invalid_period", "", "Select a valid evaluation start and end date.")
         return result()
     period = _dates(start, end)
-    settings = settings or {}
-    rotation = settings.get("rotations", {}).get("Ward A", {})
     if not rotation.get("enabled", True):
         issue("info", "rotation_disabled", "", "Ward A matching is disabled in Utilities.")
         return result()
@@ -238,9 +254,9 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
     if not rotation_aliases:
         issue("error", "missing_rotation_aliases", "", "Add at least one Ward A rotation label in Utilities.")
         return result()
-    directions = [item for item in rotation.get("directions", list(DIRECTIONS)) if item in DIRECTIONS]
     if not directions:
         issue("error", "missing_directions", "", "Select at least one evaluation direction in Utilities.")
+        return result()
     try:
         minimum_days = int(rotation.get("min_overlap_days", 1))
         if minimum_days < 1:
@@ -248,13 +264,20 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
     except (TypeError, ValueError):
         issue("error", "invalid_overlap_threshold", "", "Minimum shared scheduled days must be a positive integer.")
         return result()
+    try:
+        peer_minimum_days = int(rotation.get("peer_min_overlap_days", 1))
+        if peer_minimum_days < 1:
+            raise ValueError
+    except (TypeError, ValueError):
+        issue("error", "invalid_peer_overlap_threshold", "", "Minimum peer shared scheduled days must be a positive integer.")
+        return result()
     exclude_weekends = bool(rotation.get("exclude_weekends", False))
     if exclude_weekends:
         period = {day for day in period if day.weekday() < 5}
 
     resident_records = (resident_data or {}).get("records", [])
     team_records = (team_data or {}).get("records", [])
-    qgenda_records = (qgenda_data or {}).get("records", [])
+    qgenda_records = (qgenda_data or {}).get("records", []) if faculty_directions else []
     name_settings = settings.get("name_aliases", {})
     resident_aliases = name_settings.get("residents", {})
     faculty_aliases = name_settings.get("faculty", {})
@@ -309,15 +332,21 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
     # A parser may have withheld an invalid row. Its absence must not make
     # otherwise valid rows look like a complete account of the resident.
     unscoped_source_error = False
+    peer_unscoped_source_error = False
     for source_kind, source_issue in source_errors:
-        if source_kind == "QGenda schedule" or not source_issue["person"]:
+        if source_kind == "QGenda schedule":
             unscoped_source_error = True
+            continue
+        if not source_issue["person"]:
+            unscoped_source_error = True
+            peer_unscoped_source_error = True
             continue
         resolution = resolve_name(source_issue["person"], roster, resident_aliases)
         affected = {resolution["canonical"]} if resolution["canonical"] else set(resolution["candidates"])
         affected &= target_residents
         if not affected:
             unscoped_source_error = True
+            peer_unscoped_source_error = True
         for name in affected:
             resident_problems[name].add(source_issue["code"])
 
@@ -337,6 +366,7 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
             team_lookup[_key(alias)].add(team)
     dated_team_records = defaultdict(lambda: defaultdict(list))
     all_team_dates = set()
+    unresolved_team_members = defaultdict(list)
     had_team_notes = False
     for record in team_records:
         raw_name = record.get("resident_raw", record.get("resident", ""))
@@ -353,6 +383,7 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
         relevant = row_dates & period
         if not relevant:
             continue
+        recognized_teams = team_lookup.get(_key(record.get("team")), set())
         resolution = resolve_name(raw_name, roster, resident_aliases)
         name = resolution["canonical"]
         if name is None:
@@ -362,8 +393,11 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
             for candidate in candidates:
                 if candidate in target_residents:
                     resident_problems[candidate].add("resident_name_needs_resolution")
+            if len(recognized_teams) == 1:
+                unresolved_team = next(iter(recognized_teams))
+                for day in relevant:
+                    unresolved_team_members[(day, unresolved_team)].append({"name": _text(raw_name), "source": source})
             continue
-        recognized_teams = team_lookup.get(_key(record.get("team")), set())
         if len(recognized_teams) != 1:
             issue("warning", "unrecognized_team", name, f"Team label '{_text(record.get('team'))}' does not identify exactly one configured team.", source)
             if name in target_residents:
@@ -392,7 +426,29 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
             resident_problems[name].add("conflicting_team_dates")
             issue("warning", "conflicting_team_dates", name, f"Conflicting team assignments were excluded on {len(conflicting_team_dates[name])} day(s): {_summary(conflicting_team_dates[name])}.", "Ward A team assignments")
 
-    fixed_assignments = [entry for entry in rotation.get("fixed_assignments", []) if entry.get("enabled", True)]
+    # Freeze resident/team prerequisites before any faculty-only diagnostics.
+    peer_problems = {name: set(resident_problems[name]) for name in target_residents}
+    peer_global_errors = peer_unscoped_source_error or any(
+        item["severity"] == "error" and not item["person"]
+        and item["code"] in {"missing_resident_name", "invalid_rotation_dates", "invalid_team_dates"}
+        for item in issues
+    )
+    unresolved_peer_dates = defaultdict(set)
+    if peers_enabled:
+        for name in sorted(target_residents, key=str.casefold):
+            unresolved_names = set()
+            unresolved_sources = set()
+            for day, assignment in valid_teams[name].items():
+                for teammate in unresolved_team_members.get((day, assignment["team"]), []):
+                    unresolved_peer_dates[name].add(day)
+                    unresolved_names.add(teammate["name"])
+                    unresolved_sources.add(teammate["source"])
+            if unresolved_peer_dates[name]:
+                issue("warning", "peer_teammate_name_needs_resolution", name,
+                      f"A same-team resident name needs confirmation on {len(unresolved_peer_dates[name])} scheduled day(s): {', '.join(sorted(unresolved_names))}. Known peer matches are shown, but this resident's peer list may be incomplete. Confirm the name mapping in Utilities.",
+                      " | ".join(sorted(unresolved_sources)))
+
+    fixed_assignments = [entry for entry in rotation.get("fixed_assignments", []) if entry.get("enabled", True)] if faculty_directions else []
     faculty_roster_by_key = {}
     for record in qgenda_records:
         attending = _text(record.get("attending"))
@@ -427,7 +483,7 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
             **rule,
             "attending": attending,
             "team": rule_team,
-            "directions": [value for value in rule.get("directions", directions) if value in directions],
+            "directions": [value for value in rule.get("directions", faculty_directions) if value in faculty_directions],
         })
     tasks = rotation.get("tasks", {"Blue": ["Rounder 1"], "White": ["Rounder 2"]})
     ignored_tasks = rotation.get("ignored_tasks", ["Rounder 3"])
@@ -482,7 +538,7 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
             issue("warning", "multiple_attendings_same_team_date", "", f"{team} has more than one attending on {day.isoformat()}: {', '.join(names)}. Review whether this is intended split coverage or conflicting source data.", sources)
 
     all_ward_dates = set().union(*(ward_dates[name] for name in target_residents))
-    global_mismatch = not bool(all_ward_dates & all_team_dates & all_mapped_dates)
+    global_mismatch = bool(faculty_directions) and not bool(all_ward_dates & all_team_dates & all_mapped_dates)
     if global_mismatch:
         issue("error", "source_period_mismatch", "", "The recognized Ward A rotation dates, team dates, and mapped QGenda assignment dates do not share a date in this period. Upload sources for the same period. Fixed policy rows, if shown, still need review.", "All uploaded schedules")
     global_errors = unscoped_source_error or any(item["severity"] == "error" and not item["person"] for item in issues)
@@ -503,7 +559,7 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
         for day, team_record in valid_teams[name].items():
             team = team_record["team"]
             faculty = scheduled_faculty.get((day, team), [])
-            if not faculty:
+            if faculty_directions and not faculty:
                 missing_qgenda.add(day)
             if unresolved_faculty.get((day, team)):
                 unknown_faculty.add(day)
@@ -538,7 +594,9 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
                 for assignment in scheduled_faculty[(day, valid_teams[name][day]["team"])]
             }
             issue("warning", "conflicting_qgenda_dates", name, f"More than one attending covers this resident's mapped team on {len(conflicting_qgenda)} day(s): {_summary(conflicting_qgenda)}. Confirm whether those source rows describe intended split coverage.", " | ".join(sorted(sources)))
-        incomplete = bool(missing_team or missing_qgenda or unknown_faculty or conflicting_qgenda or conflicting_team_dates[name] or resident_problems[name] or global_mismatch or global_errors or not expected)
+        faculty_incomplete = bool(missing_team or missing_qgenda or unknown_faculty or conflicting_qgenda or conflicting_team_dates[name] or resident_problems[name] or global_mismatch or global_errors or not expected)
+        peer_incomplete = bool(missing_team or conflicting_team_dates[name] or peer_problems[name] or peer_global_errors or unresolved_peer_dates[name] or not expected)
+        incomplete = (bool(faculty_directions) and faculty_incomplete) or (peers_enabled and peer_incomplete)
         row = {
             "resident": name, "rotation": "Ward A", "block": block_label or ", ".join(sorted(blocks[name])),
             "first_date": min(expected).isoformat() if expected else "",
@@ -551,6 +609,9 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
             "unresolved_faculty_dates": _iso_dates(unknown_faculty),
             "conflicting_qgenda_dates": _iso_dates(conflicting_qgenda),
             "excluded_rotation_dates": _iso_dates(excluded_rotation_dates[name]),
+            "unresolved_peer_dates": _iso_dates(unresolved_peer_dates[name]),
+            "faculty_status": ("Needs review" if faculty_incomplete else "Suggested") if faculty_directions else "Not selected",
+            "peer_status": ("Needs review" if peer_incomplete else "Suggested") if peers_enabled else "Not selected",
             "status": "Needs review" if incomplete else "Suggested",
         }
         coverage.append(row)
@@ -583,7 +644,7 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
         scheduled_qualifies = len(dates) >= minimum_days
         if dates and not scheduled_qualifies:
             issue("info", "below_minimum_overlap", resident, f"{attending} has {len(dates)} shared scheduled day(s), below the configured minimum of {minimum_days}. A separate fixed policy may still apply.", "Matching rules")
-        qualifying_directions = [direction for direction in directions if scheduled_qualifies or pair["fixed"].get(direction)]
+        qualifying_directions = [direction for direction in faculty_directions if scheduled_qualifies or pair["fixed"].get(direction)]
         for (ev_resident, ev_attending, team, day), entry in evidence_index.items():
             if ev_resident == resident and ev_attending == attending:
                 entry["qualifies_for_match"] = bool(qualifying_directions)
@@ -602,10 +663,51 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
                 "shared_days": len(dates) if dates else None,
                 "first_overlap": min(dates).isoformat() if dates else "",
                 "last_overlap": max(dates).isoformat() if dates else "",
-                "reason": " and ".join(reasons), "status": coverage_by_resident[resident]["status"],
+                "reason": " and ".join(reasons), "status": coverage_by_resident[resident]["faculty_status"],
                 "dates": _iso_dates(dates), "source_refs": sorted(pair["refs"]),
             })
+    peer_evidence = []
+    if peers_enabled:
+        for first, second in combinations(sorted(target_residents, key=str.casefold), 2):
+            common_days = set(valid_teams[first]) & set(valid_teams[second])
+            shared_dates = {day for day in common_days if valid_teams[first][day]["team"] == valid_teams[second][day]["team"]}
+            if not shared_dates:
+                continue
+            qualifies = len(shared_dates) >= peer_minimum_days
+            teams = {valid_teams[first][day]["team"] for day in shared_dates}
+            refs = set()
+            for evaluator, evaluatee in ((first, second), (second, first)):
+                for day in sorted(shared_dates):
+                    evaluator_team = valid_teams[evaluator][day]
+                    evaluatee_team = valid_teams[evaluatee][day]
+                    day_refs = set(resident_sources[evaluator][day]) | set(resident_sources[evaluatee][day]) | set(evaluator_team["sources"]) | set(evaluatee_team["sources"])
+                    refs.update(day_refs)
+                    peer_evidence.append({
+                        "rotation": "Ward A", "evaluator": evaluator, "evaluatee": evaluatee,
+                        "team": evaluator_team["team"], "date": day.isoformat(),
+                        "reason": "Same-team scheduled overlap",
+                        "evaluator_rotation_source": " | ".join(sorted(resident_sources[evaluator][day])),
+                        "evaluatee_rotation_source": " | ".join(sorted(resident_sources[evaluatee][day])),
+                        "evaluator_team_source": " | ".join(evaluator_team["sources"]),
+                        "evaluatee_team_source": " | ".join(evaluatee_team["sources"]),
+                        "source_refs": sorted(day_refs), "qualifies_for_match": qualifies,
+                    })
+                if qualifies:
+                    match_key = "|".join([RESIDENT_TO_RESIDENT, _name_key(evaluator), _name_key(evaluatee), block_label or f"{start.isoformat()}_{end.isoformat()}", "Ward A"])
+                    status = "Suggested" if all(coverage_by_resident[name]["peer_status"] == "Suggested" for name in (first, second)) else "Needs review"
+                    matches.append({
+                        "match_id": hashlib.sha256(match_key.encode("utf-8")).hexdigest()[:20],
+                        "rotation": "Ward A", "team": ", ".join(sorted(teams)),
+                        "resident": evaluator, "peer_resident": evaluatee, "attending": "",
+                        "evaluation_direction": RESIDENT_TO_RESIDENT, "evaluator": evaluator, "evaluatee": evaluatee,
+                        "shared_days": len(shared_dates), "first_overlap": min(shared_dates).isoformat(),
+                        "last_overlap": max(shared_dates).isoformat(), "reason": "Same-team scheduled overlap",
+                        "status": status, "dates": _iso_dates(shared_dates), "source_refs": sorted(refs),
+                    })
+            if not qualifies:
+                issue("info", "below_minimum_peer_overlap", first,
+                      f"{second} has {len(shared_dates)} same-team shared scheduled day(s), below the peer minimum of {peer_minimum_days}.", "Matching rules")
     evidence = [entry for key, entry in sorted(evidence_index.items(), key=lambda item: (item[0][0].casefold(), item[0][1].casefold(), item[0][3], item[0][2]))]
     if not matches:
         issue("warning", "no_matches", "", "No evaluation pairs meet the current rules. Review the source dates, team assignments, name aliases, and minimum overlap.", "Matching results")
-    return result(matches, evidence, coverage)
+    return result(matches, evidence, coverage, peer_evidence)

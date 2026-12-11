@@ -22,16 +22,33 @@ REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 ET.register_namespace("x", NS)
 ET.register_namespace("r", REL)
 
+RESIDENT_FACULTY_SHEET = "Residents evaluate faculty"
+FACULTY_RESIDENT_SHEET = "Faculty evaluate residents"
+PEER_SHEET = "Residents evaluate residents"
+REVIEW_SHEET = "Needs review"
+FACULTY_DETAIL_SHEET = "Match detail"
+PEER_DETAIL_SHEET = "Peer match detail"
+COVERAGE_SHEET = "Coverage"
+SETTINGS_SHEET = "Run settings"
+ASSIGNMENT_SHEETS = (RESIDENT_FACULTY_SHEET, FACULTY_RESIDENT_SHEET, PEER_SHEET)
+SIMPLE_SHEETS = list(ASSIGNMENT_SHEETS)
+SIMPLE_HEADERS = [
+    ["Rotation", "Team", "Resident", "Attending to evaluate"],
+    ["Rotation", "Team", "Attending", "Resident to evaluate"],
+    ["Rotation", "Team", "Resident", "Resident to evaluate"],
+]
 SHEETS = [
-    "Residents evaluate faculty", "Faculty evaluate residents", "Needs review",
-    "Match detail", "Coverage", "Run settings",
+    *ASSIGNMENT_SHEETS, REVIEW_SHEET, FACULTY_DETAIL_SHEET,
+    PEER_DETAIL_SHEET, COVERAGE_SHEET, SETTINGS_SHEET,
 ]
 HEADERS = [
     ["Rotation", "Team", "Resident", "Attending to evaluate", "Shared scheduled days", "Match reason", "Status", "Entered", "Notes"],
     ["Rotation", "Team", "Attending", "Resident to evaluate", "Shared scheduled days", "Match reason", "Status", "Entered", "Notes"],
+    ["Rotation", "Team", "Resident evaluator", "Resident to evaluate", "Shared scheduled days", "Match reason", "Status", "Entered", "Notes"],
     ["Severity", "Person", "Issue", "Source", "Code"],
     ["Resident", "Attending", "Team", "Date", "Task or rule", "Resident source", "Team source", "QGenda source"],
-    ["Resident", "Ward A days", "Team assigned days", "Missing team days", "Missing attending days", "Status", "Notes"],
+    ["Resident evaluator", "Resident to evaluate", "Team", "Date", "Match rule", "Evaluator rotation source", "Evaluatee rotation source", "Evaluator team source", "Evaluatee team source"],
+    ["Resident", "Ward A days", "Team assigned days", "Missing team days", "Missing attending days", "Faculty status", "Peer status", "Notes"],
     ["Setting", "Value"],
 ]
 
@@ -63,6 +80,24 @@ def _source(row, *keys):
     return ""
 
 
+def _people(match):
+    direction = match.get("evaluation_direction", "Resident evaluates faculty")
+    if direction == "Faculty evaluates resident":
+        default_evaluator, default_evaluatee = match.get("attending", ""), match.get("resident", "")
+    elif direction == "Resident evaluates resident":
+        default_evaluator, default_evaluatee = match.get("resident", ""), match.get("peer_resident", "")
+    else:
+        default_evaluator, default_evaluatee = match.get("resident", ""), match.get("attending", "")
+    return match.get("evaluator") or default_evaluator, match.get("evaluatee") or default_evaluatee
+
+
+def _day(value):
+    try:
+        return date.fromisoformat(str(value)) if value else None
+    except ValueError:
+        return value
+
+
 def _generated_label(value):
     if not value:
         return ""
@@ -75,6 +110,65 @@ def _generated_label(value):
         return str(value)
 
 
+def _period_label(run_info):
+    start, end = _day(run_info.get("period_start")), _day(run_info.get("period_end"))
+
+    def label(value, year=True):
+        if isinstance(value, (date, datetime)):
+            return f"{value:%b} {value.day}" + (f", {value.year}" if year else "")
+        return _text(value)
+
+    if start and end:
+        if start == end:
+            dates = label(start)
+        else:
+            same_year = isinstance(start, (date, datetime)) and isinstance(end, (date, datetime)) and start.year == end.year
+            dates = label(start, not same_year) + " to " + label(end)
+    else:
+        dates = label(start or end)
+    return " | ".join(part for part in [str(run_info.get("block", "") or ""), dates] if part)
+
+
+def to_simple_workbook_data(result, run_info, settings, decisions=None):
+    """Return the selected assignments without the supporting report columns."""
+    sheets = {name: [] for name in SIMPLE_SHEETS}
+    withheld = {name: 0 for name in SIMPLE_SHEETS}
+    targets = {
+        "Resident evaluates faculty": RESIDENT_FACULTY_SHEET,
+        "Faculty evaluates resident": FACULTY_RESIDENT_SHEET,
+        "Resident evaluates resident": PEER_SHEET,
+    }
+    for match in result.get("matches", []):
+        target = targets.get(match.get("evaluation_direction"), RESIDENT_FACULTY_SHEET)
+        include, _ = _selected(match, decisions)
+        if not include:
+            if match.get("status") == "Needs review":
+                withheld[target] += 1
+            continue
+        evaluator, evaluatee = _people(match)
+        sheets[target].append([match.get("rotation", "Ward A"), match.get("team", ""), evaluator, evaluatee])
+    for name in SIMPLE_SHEETS:
+        sheets[name].sort(key=lambda row: tuple(_text(row[index]).casefold() for index in (1, 2, 3)))
+
+    period = _period_label(run_info)
+    incomplete = result.get("stats", {}).get("all_required_coverage_known") is False or any(
+        item.get("severity") in {"warning", "error"} for item in result.get("issues", [])
+    )
+    notes = {}
+    for name in SIMPLE_SHEETS:
+        if withheld[name]:
+            count = withheld[name]
+            caution = f"{count} more {'assignment needs' if count == 1 else 'assignments need'} review in the app."
+        elif incomplete:
+            caution = "Other matches still need review in the app."
+        else:
+            caution = ""
+        notes[name] = "\n".join(part for part in (period, caution) if part)
+    sheets["_subtitle"] = period
+    sheets["_notes"] = notes
+    return sheets
+
+
 def to_workbook_data(result, run_info, settings, decisions=None):
     """Return display rows, also used by the standalone workbook renderer."""
     sheets = {name: [] for name in SHEETS}
@@ -82,34 +176,30 @@ def to_workbook_data(result, run_info, settings, decisions=None):
     selected_count = 0
     for match in result.get("matches", []):
         include, note = _selected(match, decisions)
+        evaluator, evaluatee = _people(match)
+        direction = match.get("evaluation_direction", "Resident evaluates faculty")
         if not include:
-            direction = match.get("evaluation_direction", "Evaluation")
             exposure = f" {match['shared_days']} shared scheduled days." if match.get("shared_days") is not None else " Fixed assignment rule."
-            notes.append(["Review" if match.get("status") == "Needs review" else "Info", match.get("resident", ""),
-                          f"Assignment not selected. {direction}: {match.get('attending', '')}.{exposure} {match.get('reason', '')}" + (f" Note: {note}" if note else ""),
+            notes.append(["Review" if match.get("status") == "Needs review" else "Info", evaluator,
+                          f"Assignment not selected. {direction}: {evaluator} evaluates {evaluatee}.{exposure} {match.get('reason', '')}" + (f" Note: {note}" if note else ""),
                           _text(match.get("source_refs", "")), "assignment_not_selected"])
             continue
         selected_count += 1
         common = [match.get("rotation", "Ward A"), match.get("team", "")]
-        direction = match.get("evaluation_direction", "Resident evaluates faculty")
-        people = [match.get("resident", ""), match.get("attending", "")]
-        target = SHEETS[0]
-        if direction == "Faculty evaluates resident":
-            people.reverse()
-            target = SHEETS[1]
-        sheets[target].append(common + people + [match.get("shared_days"), match.get("reason", ""), match.get("status", ""), "", note])
+        target = {
+            "Resident evaluates faculty": RESIDENT_FACULTY_SHEET,
+            "Faculty evaluates resident": FACULTY_RESIDENT_SHEET,
+            "Resident evaluates resident": PEER_SHEET,
+        }.get(direction, RESIDENT_FACULTY_SHEET)
+        sheets[target].append(common + [evaluator, evaluatee] + [match.get("shared_days"), match.get("reason", ""), match.get("status", ""), "", note])
     for issue in result.get("issues", []):
         if issue.get("severity") == "info":
             continue
-        sheets[SHEETS[2]].append([str(issue.get("severity", "warning")).capitalize(), issue.get("person", ""), issue.get("message", ""), issue.get("source", ""), issue.get("code", "")])
-    sheets[SHEETS[2]].extend(notes)
+        sheets[REVIEW_SHEET].append([str(issue.get("severity", "warning")).capitalize(), issue.get("person", ""), issue.get("message", ""), issue.get("source", ""), issue.get("code", "")])
+    sheets[REVIEW_SHEET].extend(notes)
     seen = set()
     for row in result.get("evidence", []):
-        day = row.get("date", "")
-        try:
-            day = date.fromisoformat(str(day)) if day else None
-        except ValueError:
-            pass
+        day = _day(row.get("date", ""))
         reason = row.get("qgenda_task", row.get("task", row.get("reason", "")))
         if row.get("qualifies_for_match") is False:
             reason = str(reason) + " (below minimum shared days)"
@@ -118,7 +208,19 @@ def to_workbook_data(result, run_info, settings, decisions=None):
                   _source(row, "team_source", "team_sources"), _source(row, "qgenda_source", "qgenda_sources", "attending_source", "source")]
         key = tuple(_text(x) for x in values)
         if key not in seen:
-            sheets[SHEETS[3]].append(values)
+            sheets[FACULTY_DETAIL_SHEET].append(values)
+            seen.add(key)
+    seen = set()
+    for row in result.get("peer_evidence", []):
+        reason = row.get("reason", "Same team on overlapping Ward A dates")
+        if row.get("qualifies_for_match") is False:
+            reason = str(reason) + " (below minimum peer shared days)"
+        values = [row.get("evaluator", ""), row.get("evaluatee", ""), row.get("team", ""), _day(row.get("date", "")), reason,
+                  _source(row, "evaluator_rotation_source"), _source(row, "evaluatee_rotation_source"),
+                  _source(row, "evaluator_team_source"), _source(row, "evaluatee_team_source")]
+        key = tuple(_text(x) for x in values)
+        if key not in seen:
+            sheets[PEER_DETAIL_SHEET].append(values)
             seen.add(key)
     for row in result.get("coverage", []):
         missing_team = row.get("missing_team_dates", [])
@@ -137,10 +239,13 @@ def to_workbook_data(result, run_info, settings, decisions=None):
             details.append("Multiple attendings need review: " + ", ".join(row["conflicting_qgenda_dates"]))
         if row.get("excluded_rotation_dates"):
             details.append("Overlapping rotations need review: " + ", ".join(row["excluded_rotation_dates"]))
+        if row.get("unresolved_peer_dates"):
+            details.append("Peer names need review: " + ", ".join(row["unresolved_peer_dates"]))
         missing_attending = len(missing_qgenda) if row.get("team_days") else "Team needed"
-        sheets[SHEETS[4]].append([row.get("resident", ""), row.get("rotation_days", ""), row.get("team_days", ""), len(missing_team), missing_attending, row.get("status", ""), "\n".join(details)])
+        sheets[COVERAGE_SHEET].append([row.get("resident", ""), row.get("rotation_days", ""), row.get("team_days", ""), len(missing_team), missing_attending,
+                                      row.get("faculty_status", row.get("status", "")), row.get("peer_status", ""), "\n".join(details)])
     rule = settings.get("rotations", {}).get("Ward A", {})
-    rows = sheets[SHEETS[5]]
+    rows = sheets[SETTINGS_SHEET]
     rows.extend([
         ["Purpose", "Assignment worksheet for manual entry into New Innovations"],
         ["Rotation", "Ward A"],
@@ -151,16 +256,19 @@ def to_workbook_data(result, run_info, settings, decisions=None):
         ["Selected assignment rows", selected_count],
         ["Workbook view", run_info.get("view_mode", "Selected assignments")],
         ["Coverage complete", "Yes" if result.get("stats", {}).get("all_required_coverage_known") else "No. See Needs review and Coverage."],
-        ["Minimum shared scheduled days", rule.get("min_overlap_days", 1)],
+        ["Minimum faculty shared scheduled days", rule.get("min_overlap_days", 1)],
+        ["Minimum peer shared scheduled days", rule.get("peer_min_overlap_days", 1)],
         ["Minimum-day rule", "Prototype setting. Ward A minimum exposure has not been specified by the program."],
         ["Blue Team tasks", ", ".join(rule.get("tasks", {}).get("Blue", []))],
         ["White Team tasks", ", ".join(rule.get("tasks", {}).get("White", []))],
         ["Excluded task labels", ", ".join(rule.get("ignored_tasks", []))],
         ["Weekend setting", "Exclude weekends" if rule.get("exclude_weekends") else "Include weekends within dated rotation and team assignments"],
         ["Exposure definition", "Intersection of rotation dates, team dates, selected period, and attending dates. Clinic and weekend notes do not establish daily attendance and are not applied as exclusions."],
+        ["Peer exposure definition", "Intersection of both residents' Ward A dates and valid assignments to the same team within the selected period. QGenda coverage does not determine peer matches. Clinic and weekend notes are not applied as date exclusions."],
+        ["Peer pairing rule", "Each qualifying resident evaluates the other resident. Both directions are listed, self-evaluations are excluded, and duplicate dates count once. Residents on different teams or without overlapping dates are not matched."],
         ["Fixed assignment rule", "White Team fixed assignments are policy-based and do not require shared QGenda dates. Shared-day count is blank when no schedule overlap exists."],
         ["Identity matching", "Exact normalized names and saved aliases. Short or ambiguous names remain for review."],
-        ["Scope", "Ward A Rounders 1 and 2. Rounder 3, night coverage, peer evaluations, and rotation evaluations are outside this version."],
+        ["Scope", "Ward A Rounders 1 and 2, plus resident evaluations of residents on the same team. Rounder 3, night coverage, and rotation evaluations are outside this version."],
     ])
     for source in run_info.get("sources", []):
         if isinstance(source, dict):
@@ -184,10 +292,8 @@ def to_workbook_data(result, run_info, settings, decisions=None):
         rows.append(["Run fingerprint", run_info["input_signature"]])
     rows.append(["Settings snapshot", json.dumps(settings, ensure_ascii=False, sort_keys=True)])
     sheets["_subtitle"] = f"{run_info.get('block', 'Ward A')}, {run_info.get('period_start', '')} to {run_info.get('period_end', '')}. Coverage is incomplete." if not result.get("stats", {}).get("all_required_coverage_known") else f"{run_info.get('block', 'Ward A')}, {run_info.get('period_start', '')} to {run_info.get('period_end', '')}."
-    sheets["_notes"] = {
-        SHEETS[0]: f"{len(sheets[SHEETS[0]])} selected assignments. See Needs review before entering assignments.",
-        SHEETS[1]: f"{len(sheets[SHEETS[1]])} selected assignments. See Needs review before entering assignments.",
-    }
+    sheets["_notes"] = {name: f"{len(sheets[name])} selected assignments. See Needs review before entering assignments." for name in ASSIGNMENT_SHEETS}
+    sheets["_notes"][PEER_SHEET] = f"{len(sheets[PEER_SHEET])} selected peer assignments. Matches use shared team dates and do not require attending coverage."
     return sheets
 
 
@@ -221,14 +327,45 @@ def _row_height(values, widths):
     return min(400, max(14, 14 * lines))
 
 
-def build_excel(result, run_info, settings, decisions=None):
-    data = to_workbook_data(result, run_info, settings, decisions)
-    template = Path(__file__).resolve().parent / "templates" / "assignment_workbook.xlsx"
+def _column_letter(number):
+    letters = ""
+    while number:
+        number, digit = divmod(number - 1, 26)
+        letters = chr(65 + digit) + letters
+    return letters
+
+
+def _resize_body_range(reference, last):
+    ranges = []
+    for part in reference.split():
+        match = re.fullmatch(r"(\$?[A-Z]+)\$?7(?::(\$?[A-Z]+)\$?\d+)?", part)
+        if match:
+            ranges.append(f"{match[1]}7:{match[2] or match[1]}{last}")
+        else:
+            ranges.append(part)
+    return " ".join(ranges)
+
+
+def build_excel(result, run_info, settings, decisions=None, *, detailed=False):
+    """Build the simple assignment list, or the optional supporting report."""
+    if detailed:
+        data = to_workbook_data(result, run_info, settings, decisions)
+        sheet_names, headers = SHEETS, HEADERS
+        template_name = "assignment_workbook.xlsx"
+    else:
+        data = to_simple_workbook_data(result, run_info, settings, decisions)
+        sheet_names, headers = SIMPLE_SHEETS, SIMPLE_HEADERS
+        template_name = "simple_assignment_workbook.xlsx"
+    template = Path(__file__).resolve().parent / "templates" / template_name
     if not template.exists():
         raise FileNotFoundError("The Excel template is missing. Keep the templates folder with the application.")
     with ZipFile(template) as source:
         archive = {name: source.read(name) for name in source.namelist()}
-    for index, sheet_name in enumerate(SHEETS, 1):
+    workbook = ET.fromstring(archive["xl/workbook.xml"])
+    template_sheets = [node.get("name") for node in workbook.findall("./" + _tag("sheets") + "/" + _tag("sheet"))]
+    if template_sheets != sheet_names:
+        raise ValueError("The Excel template belongs to a different app version. Replace the templates folder with the one included in this update.")
+    for index, sheet_name in enumerate(sheet_names, 1):
         path = f"xl/worksheets/sheet{index}.xml"
         root = ET.fromstring(archive[path])
         sheet_data = root.find(_tag("sheetData"))
@@ -241,11 +378,11 @@ def build_excel(result, run_info, settings, decisions=None):
         for row in list(sheet_data):
             if int(row.get("r", "0")) >= 7:
                 sheet_data.remove(row)
-        rows = data[sheet_name] or [[None] * len(HEADERS[index - 1])]
+        rows = data[sheet_name] or [[None] * len(headers[index - 1])]
         for number, values in enumerate(rows, 7):
             row = ET.SubElement(sheet_data, _tag("row"), {"r": str(number), "ht": str(_row_height(values, widths)), "customHeight": "1"})
             for offset, value in enumerate(values, 2):
-                col = chr(64 + offset)
+                col = _column_letter(offset)
                 row.append(_cell(f"{col}{number}", value, styles.get(col)))
         row5 = next(row for row in sheet_data if row.get("r") == "5")
         old = next(cell for cell in row5 if cell.get("r") == "B5")
@@ -253,12 +390,15 @@ def build_excel(result, run_info, settings, decisions=None):
         row5.remove(old)
         note = data.get("_notes", {}).get(sheet_name, data["_subtitle"])
         row5.insert(0, _cell("B5", note, style))
+        if not detailed:
+            row5.set("ht", str(max(14, 14 * len(note.splitlines()))))
+            row5.set("customHeight", "1")
         last = 6 + len(rows)
-        last_col = chr(65 + len(HEADERS[index - 1]))
+        last_col = _column_letter(1 + len(headers[index - 1]))
         for node in root.findall(_tag("conditionalFormatting")):
-            node.set("sqref", f"H7:H{last}")
+            node.set("sqref", _resize_body_range(node.get("sqref", ""), last))
         for node in root.findall("./" + _tag("dataValidations") + "/" + _tag("dataValidation")):
-            node.set("sqref", f"I7:I{last}")
+            node.set("sqref", _resize_body_range(node.get("sqref", ""), last))
         dim = root.find(_tag("dimension"))
         if dim is not None:
             dim.set("ref", f"A1:{last_col}{last}")
@@ -270,15 +410,15 @@ def build_excel(result, run_info, settings, decisions=None):
         if autofilter is not None:
             autofilter.set("ref", f"B6:{last_col}{last}")
         archive[table_path] = ET.tostring(table, encoding="utf-8", xml_declaration=True)
-    workbook = ET.fromstring(archive["xl/workbook.xml"])
     names = workbook.find(_tag("definedNames"))
     if names is not None:
         for node in names:
             if node.get("name") == "_xlnm.Print_Area":
                 index = int(node.get("localSheetId", "0"))
-                if index < 2:
-                    end = max(7, 6 + len(data[SHEETS[index]]))
-                    node.text = f"'{SHEETS[index]}'!$B$2:$J${end}"
+                if 0 <= index < len(sheet_names):
+                    end = max(7, 6 + len(data[sheet_names[index]]))
+                    last_col = _column_letter(1 + len(headers[index]))
+                    node.text = f"'{sheet_names[index]}'!$B$2:${last_col}${end}"
     archive["xl/workbook.xml"] = ET.tostring(workbook, encoding="utf-8", xml_declaration=True)
     output = io.BytesIO()
     with ZipFile(output, "w", ZIP_DEFLATED) as target:
@@ -295,7 +435,8 @@ def build_assignment_csv(result, decisions=None):
         include, note = _selected(match, decisions)
         if not include:
             continue
-        values = [match.get("rotation", "Ward A"), match.get("team", ""), match.get("evaluation_direction", ""), match.get("evaluator", ""), match.get("evaluatee", ""), match.get("shared_days"), match.get("reason", ""), match.get("status", ""), "", note]
+        evaluator, evaluatee = _people(match)
+        values = [match.get("rotation", "Ward A"), match.get("team", ""), match.get("evaluation_direction", ""), evaluator, evaluatee, match.get("shared_days"), match.get("reason", ""), match.get("status", ""), "", note]
         cleaned = []
         for value in values:
             if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
