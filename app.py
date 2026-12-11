@@ -380,6 +380,7 @@ def show_source_periods(teams, qgenda):
 
 def source_signature(settings):
     payload = {
+        "app_version": VERSION,
         "sources": {kind: [(item["name"], item["sha256"]) for item in files] for kind, files in st.session_state.source_payloads.items()},
         "profiles": st.session_state.source_profiles,
         "manual_teams": st.session_state.manual_teams,
@@ -421,7 +422,7 @@ def render_review(residents, teams, qgenda):
         st.session_state.decisions = {}
         st.session_state.decisions_signature = signature
         if had_decisions:
-            st.info("The inputs changed. The assignments have been recalculated and selection notes have been reset.")
+            st.info("The schedules or matching rules changed. The assignments have been recalculated and selection notes have been reset.")
     result = match_ward_a(
         residents, teams, qgenda, settings,
         st.session_state.period_start, st.session_state.period_end,
@@ -441,7 +442,7 @@ def render_review(residents, teams, qgenda):
     if peer_enabled:
         st.caption(f"Resident-to-resident assignments: {result.get('stats', {}).get('resident_to_resident_count', 0)}. Minimum overlap settings are editable in Utilities.")
     if important:
-        st.warning("Some assignments need review. Their rows start unchecked. The optional detailed workbook includes the issues and coverage details.")
+        st.warning("Some schedule information needs review. Matches with clear dates remain selected. Rows marked Needs review start unchecked. See the review list below for missing dates and other issues.")
     render_issues(issues, expanded=False)
     if matches:
         filter_columns = st.columns([2, 2, 1])

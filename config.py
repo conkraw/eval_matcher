@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import unicodedata
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 FACULTY_DIRECTIONS = ["Resident evaluates faculty", "Faculty evaluates resident"]
 RESIDENT_TO_RESIDENT = "Resident evaluates resident"
 DIRECTIONS = FACULTY_DIRECTIONS + [RESIDENT_TO_RESIDENT]

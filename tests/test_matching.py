@@ -100,10 +100,23 @@ class MatchingTests(unittest.TestCase):
         self.assertIn("source_period_mismatch", {row["code"] for row in result["issues"]})
         self.assertFalse(result["stats"]["all_required_coverage_known"])
 
-    def test_calendar_headers_do_not_supply_attending_coverage(self):
+    def test_partial_attending_schedule_keeps_known_pairs_and_flags_coverage(self):
         result = self.run_match(duties=[duty()], qmeta={"coverage_dates": ["2026-12-01", "2026-12-02"], "assignment_dates": ["2026-12-01"]})
         self.assertEqual(result["coverage"][0]["missing_qgenda_dates"], ["2026-12-02"])
-        self.assertEqual(result["matches"][0]["status"], "Needs review")
+        self.assertEqual(result["coverage"][0]["faculty_status"], "Needs review")
+        self.assertFalse(result["stats"]["all_required_coverage_known"])
+        self.assertEqual(len(result["matches"]), 2)
+        self.assertEqual({row["evaluation_direction"] for row in result["matches"]}, {RESIDENT_TO_FACULTY, FACULTY_TO_RESIDENT})
+        self.assertEqual({row["status"] for row in result["matches"]}, {"Suggested"})
+        self.assertEqual({tuple(row["dates"]) for row in result["matches"]}, {("2026-12-01",)})
+        self.assertEqual({row["date"] for row in result["evidence"]}, {"2026-12-01"})
+        self.assertIn("missing_qgenda_dates", {row["code"] for row in result["issues"]})
+
+    def test_unresolved_attending_is_not_treated_as_a_simple_schedule_gap(self):
+        result = self.run_match(duties=[duty(), duty("2026-12-02", name="J Brown")])
+        self.assertEqual({row["attending"] for row in result["matches"]}, {"Jordan Brown"})
+        self.assertEqual({row["status"] for row in result["matches"]}, {"Needs review"})
+        self.assertEqual(result["coverage"][0]["unresolved_faculty_dates"], ["2026-12-02"])
 
     def test_partial_resident_name_is_held_without_inferred_team(self):
         result = self.run_match(teams=[team(name="Smith")])
@@ -128,6 +141,8 @@ class MatchingTests(unittest.TestCase):
         result = self.run_match(duties=[duty(), duty()], config=config)
         self.assertEqual(result["matches"], [])
         self.assertFalse(result["evidence"][0]["qualifies_for_match"])
+        self.assertEqual(result["coverage"][0]["missing_qgenda_dates"], ["2026-12-02"])
+        self.assertFalse(result["stats"]["all_required_coverage_known"])
         valid = self.run_match(config=config)
         self.assertEqual(len(valid["matches"]), 1)
         self.assertEqual(valid["matches"][0]["evaluator"], "Smith, Alex")

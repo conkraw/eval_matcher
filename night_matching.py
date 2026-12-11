@@ -342,6 +342,7 @@ def match_night_call(resident_data, team_data, qgenda_data, settings, period_sta
     for day in sorted(ambiguous_dates):
         issue("warning", "night_multiple_attendings", "", f"More than one Night Call attending appears on {day.isoformat()}. Confirm whether this is intended split coverage.", " | ".join(sorted({row["source"] for row in duties[day]})))
     coverage = {}
+    faculty_pair_status = {}
     evidence = {}
     for name in sorted(targets, key=str.casefold):
         expected = effective_expected[name]
@@ -368,7 +369,11 @@ def match_night_call(resident_data, team_data, qgenda_data, settings, period_sta
         if missing_q:
             issue("warning", "night_missing_qgenda_dates", name, f"No resolved Night Call attending covers {len(missing_q)} assigned night(s): {_summary(missing_q)}.", "QGenda schedule")
         common_problem = bool(missing_team or conflicting[name] or problems[name] or uncertain_dates[name] or global_source_error or not expected)
-        faculty_bad = common_problem or bool(missing_q or unknown_q or conflict_q or q_source_error)
+        # Keep known night pairs usable when another Night Call date is absent.
+        # Coverage still records that the resident's full list is incomplete.
+        faculty_pair_bad = common_problem or bool(unknown_q or conflict_q or q_source_error)
+        faculty_bad = faculty_pair_bad or bool(missing_q)
+        faculty_pair_status[name] = "Needs review" if faculty_pair_bad else "Suggested"
         peer_bad = common_problem or bool(unresolved_peer_dates[name])
         row = {
             "resident": name, "rotation": "Ward A", "shift": "Night", "block": block_label,
@@ -413,7 +418,7 @@ def match_night_call(resident_data, team_data, qgenda_data, settings, period_sta
                                       "team": ", ".join(sorted(pair["teams"])), "resident": name, "attending": attending,
                                       "evaluation_direction": direction, "evaluator": evaluator, "evaluatee": evaluatee,
                                       "shared_days": len(dates), "first_overlap": min(dates).isoformat(), "last_overlap": max(dates).isoformat(),
-                                      "reason": "Night call overlap", "status": coverage[name]["faculty_status"], "dates": _iso_dates(dates),
+                                      "reason": "Night call overlap", "status": faculty_pair_status[name], "dates": _iso_dates(dates),
                                       "source_refs": sorted(pair["refs"]), "night_match": True, "contexts": ["Night"]})
     result["evidence"] = [evidence[key] for key in sorted(evidence)]
     if peers_enabled:

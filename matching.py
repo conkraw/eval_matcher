@@ -546,6 +546,7 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
     evidence_index = {}
     coverage = []
     coverage_by_resident = {}
+    faculty_pair_status = {}
     for name in sorted(target_residents, key=str.casefold):
         expected = ward_dates[name]
         team_days = set(valid_teams[name])
@@ -594,7 +595,11 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
                 for assignment in scheduled_faculty[(day, valid_teams[name][day]["team"])]
             }
             issue("warning", "conflicting_qgenda_dates", name, f"More than one attending covers this resident's mapped team on {len(conflicting_qgenda)} day(s): {_summary(conflicting_qgenda)}. Confirm whether those source rows describe intended split coverage.", " | ".join(sorted(sources)))
-        faculty_incomplete = bool(missing_team or missing_qgenda or unknown_faculty or conflicting_qgenda or conflicting_team_dates[name] or resident_problems[name] or global_mismatch or global_errors or not expected)
+        # A missing QGenda duty makes the assignment list incomplete, but does
+        # not invalidate a pair supported by known overlapping dates.
+        faculty_pair_needs_review = bool(missing_team or unknown_faculty or conflicting_qgenda or conflicting_team_dates[name] or resident_problems[name] or global_mismatch or global_errors or not expected)
+        faculty_incomplete = faculty_pair_needs_review or bool(missing_qgenda)
+        faculty_pair_status[name] = "Needs review" if faculty_pair_needs_review else "Suggested"
         peer_incomplete = bool(missing_team or conflicting_team_dates[name] or peer_problems[name] or peer_global_errors or unresolved_peer_dates[name] or not expected)
         incomplete = (bool(faculty_directions) and faculty_incomplete) or (peers_enabled and peer_incomplete)
         row = {
@@ -663,7 +668,7 @@ def match_ward_a(resident_data, team_data, qgenda_data, settings, period_start, 
                 "shared_days": len(dates) if dates else None,
                 "first_overlap": min(dates).isoformat() if dates else "",
                 "last_overlap": max(dates).isoformat() if dates else "",
-                "reason": " and ".join(reasons), "status": coverage_by_resident[resident]["faculty_status"],
+                "reason": " and ".join(reasons), "status": faculty_pair_status[resident],
                 "dates": _iso_dates(dates), "source_refs": sorted(pair["refs"]),
             })
     peer_evidence = []

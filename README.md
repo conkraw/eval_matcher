@@ -1,6 +1,6 @@
 # Ward A Evaluation Matcher
 
-Version 0.4.0
+Version 0.4.1
 
 This Streamlit app prepares a line-by-line evaluation assignment worksheet from resident rotations, dated team assignments, and hospitalist schedules. Ward A includes resident evaluations of faculty, faculty evaluations of residents, and resident evaluations of other residents.
 
@@ -22,7 +22,7 @@ For Streamlit Community Cloud, put the extracted files in a repository and selec
 3. Upload the matching hospitalist QGenda export for attending evaluations. The supplied Calendar By Staff layout is recognized. More than one file can be loaded if the period spans exports. When only resident-to-resident evaluations are enabled, the app can proceed directly from Teams to Review.
 4. Review the assignments and download Excel. Include controls which rows are exported. Notes are kept with stable evaluator, person-to-evaluate, and direction identifiers. Filters change the display without changing which rows are selected. The Resident filter finds either resident in a resident-to-resident assignment.
 
-Changing a source, date, or matching rule recalculates the results and clears old review selections and notes. This prevents an earlier review from being applied to a different run.
+Changing a source, date, matching rule, or app version recalculates the results and clears old review selections and notes. This prevents an earlier review from being applied to a different run.
 
 ## Initial Ward A rules
 
@@ -69,7 +69,9 @@ The app handles split blocks and a change of team within a block. Conflicting te
 
 The name matcher recognizes complete names in either First Last or Last, First format. Abbreviations and alternate spellings use saved name mappings. Similar full names remain distinct. A resident missing from a White Team file is not assumed to be on Blue Team.
 
-Rows with incomplete information required for that evaluation direction start unchecked. They can be inspected, annotated, and included after review. A scheduled pair on known dates may still need review because the full assignment list could be incomplete. Attending coverage and resident-to-resident coverage are assessed separately.
+Known resident-attending matches remain selected when other dates in the QGenda schedule are missing. The missing dates still appear in the review list and coverage report, so the complete assignment list may need additions. No attending is inferred for an uncovered date. This applies to daytime and night call.
+
+Rows affected by unresolved names, conflicting assignments, malformed sources, or incomplete resident/team dates still start unchecked. They can be inspected, annotated, and included after review. Attending coverage and resident-to-resident coverage are assessed separately.
 
 Clinic, weekend, and QGenda footer notes are retained for review. They do not automatically change daily attendance. This version measures scheduled overlap, not verified clinical contact. Explicit overlapping rotation intervals are withheld for review.
 
@@ -136,4 +138,4 @@ python -m pytest -q tests
 
 ## Next modules
 
-Resident-to-rotation evaluations, daytime ED Admit, Ward B, and the other rotations in the original email are not implemented in version 0.4.0. The settings structure leaves room to add each rotation and its rules separately.
+Resident-to-rotation evaluations, daytime ED Admit, Ward B, and the other rotations in the original email are not implemented in version 0.4.1. The settings structure leaves room to add each rotation and its rules separately.

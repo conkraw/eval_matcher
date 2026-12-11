@@ -160,7 +160,7 @@ def to_simple_workbook_data(result, run_info, settings, decisions=None):
             count = withheld[name]
             caution = f"{count} more {'assignment needs' if count == 1 else 'assignments need'} review in the app."
         elif incomplete:
-            caution = "Other matches still need review in the app."
+            caution = "Some schedule dates or names still need review in the app."
         else:
             caution = ""
         notes[name] = "\n".join(part for part in (period, caution) if part)
@@ -258,6 +258,7 @@ def to_workbook_data(result, run_info, settings, decisions=None):
         ["Selected assignment rows", selected_count],
         ["Workbook view", run_info.get("view_mode", "Selected assignments")],
         ["Coverage complete", "Yes" if result.get("stats", {}).get("all_required_coverage_known") else "No. See Needs review and Coverage."],
+        ["Missing attending dates", "Known matches remain selected when only other QGenda dates are missing. Missing dates remain in Needs review and Coverage. No attending is inferred for an uncovered date."],
         ["Minimum daytime faculty shared days", rule.get("min_overlap_days", 1)],
         ["Minimum daytime peer shared days", rule.get("peer_min_overlap_days", 1)],
         ["Minimum-day rule", "Prototype setting. Ward A minimum exposure has not been specified by the program."],

@@ -78,13 +78,42 @@ class NightMatchingTests(unittest.TestCase):
         self.assertEqual({row["team"] for row in peers}, {"Night Team"})
         self.assertTrue(all("Casey" not in row["evaluator"] + row["evaluatee"] for row in peers))
 
-    def test_missing_attending_dates_do_not_block_peer_matches(self):
+    def test_partial_night_schedule_keeps_known_pairs_and_flags_coverage(self):
         result = self.run_nights(duties=[q(), q("2026-12-03")])
         faculty = [row for row in result["matches"] if row["evaluation_direction"] in FACULTY_DIRECTIONS]
         peers = [row for row in result["matches"] if row["evaluation_direction"] == RESIDENT_TO_RESIDENT]
-        self.assertEqual({row["status"] for row in faculty}, {"Needs review"})
+        self.assertEqual(len(faculty), 4)
+        self.assertEqual({row["evaluation_direction"] for row in faculty}, set(FACULTY_DIRECTIONS))
+        self.assertEqual({row["status"] for row in faculty}, {"Suggested"})
+        self.assertEqual({row["shared_days"] for row in faculty}, {2})
+        self.assertEqual({tuple(row["dates"]) for row in faculty}, {("2026-12-01", "2026-12-03")})
+        self.assertEqual({row["date"] for row in result["evidence"]}, {"2026-12-01", "2026-12-03"})
         self.assertEqual({row["status"] for row in peers}, {"Suggested"})
         self.assertEqual(result["coverage"][0]["missing_qgenda_dates"], ["2026-12-02"])
+        self.assertTrue(all(row["faculty_status"] == "Needs review" for row in result["coverage"]))
+        self.assertFalse(result["stats"]["all_required_coverage_known"])
+
+    def test_partial_night_schedule_does_not_supply_missing_exposure_days(self):
+        configured = settings()
+        configured["rotations"]["Ward A"]["night_call"]["min_overlap_days"] = 3
+        result = self.run_nights(duties=[q(), q(), q("2026-12-03")], configured=configured)
+        self.assertEqual(result["stats"]["resident_to_faculty_count"], 0)
+        self.assertEqual(result["stats"]["faculty_to_resident_count"], 0)
+        self.assertEqual(result["stats"]["resident_to_resident_count"], 2)
+        self.assertTrue(all(not row["qualifies_for_match"] for row in result["evidence"]))
+
+    def test_unknown_or_conflicting_night_attendings_still_need_review(self):
+        cases = [
+            [q(), q("2026-12-02", name="T Teacher"), q("2026-12-03")],
+            [q(), q("2026-12-02"), q("2026-12-02", name="Helper, Harper"), q("2026-12-03")],
+        ]
+        for duties in cases:
+            with self.subTest(duties=duties):
+                result = self.run_nights(duties=duties)
+                faculty = [row for row in result["matches"] if row["evaluation_direction"] in FACULTY_DIRECTIONS]
+                self.assertTrue(faculty)
+                self.assertEqual({row["status"] for row in faculty}, {"Needs review"})
+                self.assertNotIn("T Teacher", {row["attending"] for row in faculty})
 
     def test_qgenda_errors_are_independent_of_peer_prerequisites(self):
         result = self.run_nights(qissues=[{"severity": "error", "code": "unreadable_row", "message": "Bad QGenda row"}])
@@ -173,6 +202,27 @@ class NightMatchingTests(unittest.TestCase):
         self.assertEqual({row["shared_days"] for row in result["matches"]}, {3})
         self.assertTrue(all(row["contexts"] == ["Day", "Night"] for row in result["matches"]))
         self.assertTrue(all(row["team"] == "Blue, Night Gen Peds" for row in result["matches"]))
+
+    def test_wrapper_keeps_valid_pair_with_partial_day_coverage(self):
+        residents = [resident(rotation="Ward A", end="2026-12-02"), resident(start="2026-12-03", end="2026-12-03")]
+        teams = pack([{"resident_raw": "Alex Example", "team": "Blue", "start_date": "2026-12-01", "end_date": "2026-12-02", "source": "teams.csv"}])
+        teams["night_records"] = [night(start="2026-12-03", end="2026-12-03")]
+        result = match_ward_a_with_nights(pack(residents), teams, pack([q(task="Rounder 1"), q("2026-12-03")]), settings(), "2026-12-01", "2026-12-03", "Test block")
+        self.assertEqual(len(result["matches"]), 2)
+        self.assertEqual({row["status"] for row in result["matches"]}, {"Suggested"})
+        self.assertEqual({tuple(row["dates"]) for row in result["matches"]}, {("2026-12-01", "2026-12-03")})
+        self.assertFalse(result["stats"]["all_required_coverage_known"])
+
+    def test_wrapper_keeps_ambiguous_night_component_for_review(self):
+        residents = [resident(rotation="Ward A", end="2026-12-02"), resident(start="2026-12-03", end="2026-12-03")]
+        teams = pack([{"resident_raw": "Alex Example", "team": "Blue", "start_date": "2026-12-01", "end_date": "2026-12-02", "source": "teams.csv"}])
+        teams["night_records"] = [night(start="2026-12-03", end="2026-12-03")]
+        duties = [q(task="Rounder 1"), q("2026-12-02", task="Rounder 1"), q("2026-12-03"), q("2026-12-03", name="Helper, Harper")]
+        result = match_ward_a_with_nights(pack(residents), teams, pack(duties), settings(), "2026-12-01", "2026-12-03", "Test block")
+        merged = [row for row in result["matches"] if row["attending"] == "Teacher, Taylor"]
+        self.assertEqual(len(merged), 2)
+        self.assertTrue(all(row["contexts"] == ["Day", "Night"] for row in merged))
+        self.assertEqual({row["status"] for row in merged}, {"Needs review"})
 
     def test_night_only_wrapper_does_not_request_daytime_ward_a(self):
         teams = pack([])
