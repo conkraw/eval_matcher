@@ -1,4 +1,4 @@
-"""Streamlit interface for preparing Ward A evaluation assignments."""
+"""Streamlit interface for pediatric evaluation assignments."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from matching import resolve_name
 from night_matching import match_ward_a_with_nights as match_ward_a
 from parsers import parse_night_schedule, parse_qgenda, parse_resident_schedule, parse_team_schedule, read_tables
 from ui_imports import PROFILE_FIELDS, cell_text, combine_results, parse_with_profile, profile_choices
+from peds_em_ui import initialize_em, render_em_workflow, render_em_rules
 
 
 STEPS = ["1. Residents", "2. Teams", "3. QGenda", "4. Review & export"]
@@ -76,10 +77,12 @@ def initialize():
         "decisions_signature": "",
         "nav": "Match evaluations",
         "settings_notice": "",
+        "active_rotation": "Ward A",
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+    initialize_em()
 
 
 def capture_upload(kind, widget_key, multiple):
@@ -290,39 +293,40 @@ def block_options(data):
     return list(unique.values())
 
 
-def choose_period(residents):
+def choose_period(residents, prefix=""):
     blocks = block_options(residents)
     if not blocks:
         return
     today = datetime.now(ZoneInfo("America/New_York")).date()
     default_index = next((i for i, item in enumerate(blocks) if _date(item["start_date"]) <= today <= _date(item["end_date"])), 0)
-    previous = st.session_state.get("selected_block")
+    block_key, start_key, end_key = prefix + "selected_block", prefix + "period_start", prefix + "period_end"
+    previous = st.session_state.get(block_key)
     if previous:
         default_index = next((i for i, item in enumerate(blocks) if item["block"] == previous), default_index)
     signature = _hash(json.dumps(blocks, sort_keys=True).encode())[:12]
     selected = st.selectbox(
         "Evaluation block", range(len(blocks)), index=default_index,
         format_func=lambda i: f"{blocks[i]['block']} | {_display_date(blocks[i]['start_date'])} to {_display_date(blocks[i]['end_date'])}",
-        key=f"block_choice_{signature}",
+        key=f"{prefix}block_choice_{signature}",
     )
     block = blocks[selected]
-    st.session_state.selected_block = block["block"]
+    st.session_state[block_key] = block["block"]
     start, end = _date(block["start_date"]), _date(block["end_date"])
     default_period = (start, end)
-    if previous == block["block"] and st.session_state.get("period_start") and st.session_state.get("period_end"):
-        saved_start, saved_end = _date(st.session_state.period_start), _date(st.session_state.period_end)
+    if previous == block["block"] and st.session_state.get(start_key) and st.session_state.get(end_key):
+        saved_start, saved_end = _date(st.session_state[start_key]), _date(st.session_state[end_key])
         if start <= saved_start <= saved_end <= end:
             default_period = (saved_start, saved_end)
     period = st.date_input(
         "Dates to match", value=default_period, min_value=start, max_value=end,
-        key=f"period_{signature}_{selected}", format="MM/DD/YYYY",
+        key=f"{prefix}period_{signature}_{selected}", format="MM/DD/YYYY",
     )
     if isinstance(period, (tuple, list)) and len(period) == 2:
-        st.session_state.period_start = period[0].isoformat()
-        st.session_state.period_end = period[1].isoformat()
+        st.session_state[start_key] = period[0].isoformat()
+        st.session_state[end_key] = period[1].isoformat()
     else:
-        st.session_state.pop("period_start", None)
-        st.session_state.pop("period_end", None)
+        st.session_state.pop(start_key, None)
+        st.session_state.pop(end_key, None)
         st.info("Choose both a start date and an end date.")
 
 
@@ -384,7 +388,7 @@ def source_signature(settings):
         "sources": {kind: [(item["name"], item["sha256"]) for item in files] for kind, files in st.session_state.source_payloads.items()},
         "profiles": st.session_state.source_profiles,
         "manual_teams": st.session_state.manual_teams,
-        "settings": settings,
+        "settings": {"rule": settings["rotations"]["Ward A"], "name_aliases": settings.get("name_aliases", {}), "import_profiles": settings.get("import_profiles", {})},
         "start": st.session_state.get("period_start"),
         "end": st.session_state.get("period_end"),
         "block": st.session_state.get("selected_block"),
@@ -605,9 +609,13 @@ def render_workflow():
 def render_rotation_rules(settings):
     st.subheader("Rotation rules")
     names = list(settings["rotations"])
-    rotation = st.selectbox("Rotation", names, key=f"rotation_setting_{st.session_state.settings_revision}")
+    active = st.session_state.get("active_rotation", "Ward A")
+    rotation = st.selectbox("Rotation", names, index=names.index(active) if active in names else 0,
+                            key=f"rotation_setting_{active}_{st.session_state.settings_revision}")
     rule = deepcopy(settings["rotations"][rotation])
-    if rotation != "Ward A":
+    if rotation == "Peds EM":
+        render_em_rules(settings, commit_settings)
+    elif rotation != "Ward A":
         st.info("This is a saved draft. Matching for this rotation has not been implemented.")
         with st.form(f"draft_rotation_{rotation}_{st.session_state.settings_revision}"):
             aliases = st.text_area("Names used in the resident schedule", "\n".join(rule.get("rotation_aliases", [rotation])))
@@ -803,7 +811,7 @@ def render_profiles(settings):
 def render_backups(settings):
     st.subheader("Settings backup")
     st.write("Rules and name mappings are saved on the app server. Download a backup when you change them. Hosts that reset their local files may need the backup restored after a restart.")
-    st.download_button("Download settings backup", settings_bytes(settings), file_name="Ward_A_Matcher_Settings.json", mime="application/json")
+    st.download_button("Download settings backup", settings_bytes(settings), file_name="Pediatric_Evaluation_Matcher_Settings.json", mime="application/json")
     uploaded = st.file_uploader("Restore a settings backup", type=["json"], key="restore_settings_file")
     if uploaded:
         try:
@@ -845,21 +853,30 @@ def render_utilities():
 
 
 def main():
-    st.set_page_config(page_title="Ward A Evaluation Matcher", layout="wide", initial_sidebar_state="expanded")
+    st.set_page_config(page_title="Pediatric Evaluation Matcher", layout="wide", initial_sidebar_state="expanded")
     initialize()
     with st.sidebar:
         st.header("Evaluation Matcher")
-        st.caption(f"Ward A version {VERSION}")
+        st.caption(f"Version {VERSION}")
+        st.selectbox("Rotation to match", ["Ward A", "Peds EM"], key="active_rotation")
         st.radio("Menu", ["Match evaluations", "Utilities"], key="nav")
         st.divider()
         st.write("Current inputs")
-        for kind, label in KIND_LABELS.items():
-            count = len(st.session_state.source_payloads[kind])
-            st.caption(f"{label}: {count} file(s)")
-        if st.session_state.manual_teams:
-            st.caption(f"Manual team rows: {len(st.session_state.manual_teams)}")
+        if st.session_state.active_rotation == "Peds EM":
+            st.caption(f"Resident schedule: {len(st.session_state.source_payloads['residents'])} file(s)")
+            for kind, label in [("resident_shifts", "Resident shift files"), ("faculty_shifts", "Faculty shift files")]:
+                st.caption(f"{label}: {len(st.session_state.em_source_payloads[kind])} file(s)")
+        else:
+            for kind, label in KIND_LABELS.items():
+                count = len(st.session_state.source_payloads[kind])
+                st.caption(f"{label}: {count} file(s)")
+            if st.session_state.manual_teams:
+                st.caption(f"Manual team rows: {len(st.session_state.manual_teams)}")
         st.divider()
-        st.caption("Ward A resident-to-resident evaluations use overlapping dates on the same team. Rotation evaluations can be added separately.")
+        if st.session_state.active_rotation == "Peds EM":
+            st.caption("Peds EM matches residents and faculty by shared hours on separate resident shifts.")
+        else:
+            st.caption("Ward A resident-to-resident evaluations use overlapping dates on the same team. Rotation evaluations can be added separately.")
     if st.session_state.get("settings_load_error"):
         st.error(st.session_state.settings_load_error)
         st.info("Open Utilities and restore a valid settings backup or the default settings before matching.")
@@ -868,6 +885,8 @@ def main():
             return
     if st.session_state.nav == "Utilities":
         render_utilities()
+    elif st.session_state.active_rotation == "Peds EM":
+        render_em_workflow(parse_sources, render_uploader, render_import_summary, choose_period, render_issues, commit_settings)
     else:
         render_workflow()
 

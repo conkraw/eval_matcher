@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import unicodedata
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 FACULTY_DIRECTIONS = ["Resident evaluates faculty", "Faculty evaluates resident"]
 RESIDENT_TO_RESIDENT = "Resident evaluates resident"
 DIRECTIONS = FACULTY_DIRECTIONS + [RESIDENT_TO_RESIDENT]
@@ -20,6 +20,17 @@ DEFAULT_NIGHT_CALL = {
     "peer_min_overlap_days": 1,
     "include_saturday_cross_cover": False,
     "peer_mode": "same_service",
+}
+DEFAULT_PEDS_EM = {
+    "enabled": True,
+    "rotation_aliases": ["PEDS EM", "Peds EM", "Pediatric EM", "Pediatric Emergency Medicine"],
+    "resident_tasks": ["Peds Res 6a-3p", "Peds Res 9a-6p", "Peds Res 2p-11p", "Peds Res 5p-2a", "Peds Res 10p-7a"],
+    "faculty_tasks": ["Peds Day 6a-2p", "Peds Eve A 2p-10p", "Peds Eve B 3p-11p", "Peds ON 10p-6a"],
+    "resident_placeholders": ["Peds, OSR", "Peds 2, OSR", "Peds 3, OSR"],
+    "min_shared_shifts": 2,
+    "min_overlap_minutes": 1,
+    "directions": FACULTY_DIRECTIONS.copy(),
+    "resident_shift_overrides": {},
 }
 DEFAULT_SETTINGS = {
     "schema_version": 1,
@@ -41,7 +52,8 @@ DEFAULT_SETTINGS = {
             ],
             "exclude_weekends": False,
             "night_call": deepcopy(DEFAULT_NIGHT_CALL),
-        }
+        },
+        "Peds EM": deepcopy(DEFAULT_PEDS_EM),
     },
     "name_aliases": {"residents": {}, "faculty": {}},
     "import_profiles": {},
@@ -58,7 +70,7 @@ def settings_path():
 
 
 def upgrade_settings(settings):
-    """Add peer and night defaults to older settings without changing rules.
+    """Add newly supported matching defaults without changing saved choices.
 
     The new threshold also identifies settings that already include peer
     controls. Their saved direction choices, including disabled peers, stay
@@ -80,6 +92,12 @@ def upgrade_settings(settings):
         elif isinstance(rule["night_call"], dict):
             for key, value in DEFAULT_NIGHT_CALL.items():
                 rule["night_call"].setdefault(key, deepcopy(value))
+    if isinstance(rotations, dict):
+        if "Peds EM" not in rotations:
+            rotations["Peds EM"] = deepcopy(DEFAULT_PEDS_EM)
+        elif isinstance(rotations["Peds EM"], dict):
+            for key, value in DEFAULT_PEDS_EM.items():
+                rotations["Peds EM"].setdefault(key, deepcopy(value))
     return upgraded
 
 
@@ -95,6 +113,28 @@ def validate_settings(settings):
     for rotation, rule in rotations.items():
         if not isinstance(rule, dict):
             errors.append(f"{rotation}: rules must be an object.")
+            continue
+        if rotation == "Peds EM":
+            if not isinstance(rule.get("enabled", True), bool):
+                errors.append("Peds EM: enabled must be true or false.")
+            for field in ("rotation_aliases", "resident_tasks", "faculty_tasks", "resident_placeholders"):
+                values = rule.get(field)
+                if not isinstance(values, list) or not values or any(not isinstance(v, str) or not v.strip() for v in values):
+                    errors.append(f"Peds EM: {field.replace('_', ' ')} must contain nonempty text labels.")
+            if isinstance(rule.get("resident_tasks"), list) and isinstance(rule.get("faculty_tasks"), list):
+                overlap = {_key(v) for v in rule["resident_tasks"] if isinstance(v, str)} & {_key(v) for v in rule["faculty_tasks"] if isinstance(v, str)}
+                if overlap:
+                    errors.append("Peds EM: resident and faculty task labels must be different.")
+            for field, maximum in (("min_shared_shifts", 366), ("min_overlap_minutes", 1440)):
+                value = rule.get(field)
+                if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+                    errors.append(f"Peds EM: {field.replace('_', ' ')} must be a whole number from 1 to {maximum}.")
+            selected = rule.get("directions")
+            if not isinstance(selected, list) or not selected or any(v not in FACULTY_DIRECTIONS for v in selected):
+                errors.append("Peds EM: choose resident evaluations of faculty, faculty evaluations of residents, or both.")
+            overrides = rule.get("resident_shift_overrides", {})
+            if not isinstance(overrides, dict) or any(not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip() for k, v in overrides.items()):
+                errors.append("Peds EM: each shift correction needs a shift key and a resident name.")
             continue
         if rotation != "Ward A":
             continue

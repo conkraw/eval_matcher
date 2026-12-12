@@ -1,8 +1,8 @@
-# Ward A Evaluation Matcher
+# Pediatric Evaluation Matcher
 
-Version 0.4.1
+Version 0.5.0
 
-This Streamlit app prepares a line-by-line evaluation assignment worksheet from resident rotations, dated team assignments, and hospitalist schedules. Ward A includes resident evaluations of faculty, faculty evaluations of residents, and resident evaluations of other residents.
+This Streamlit app prepares simple evaluation assignment lists for Ward A and Peds Emergency Medicine. Choose the rotation in the sidebar. Ward A includes evaluations between residents and faculty and resident peer evaluations. Peds EM includes resident evaluations of faculty and faculty evaluations of residents.
 
 ## Start the app
 
@@ -13,9 +13,40 @@ python -m pip install -r requirements.txt
 python -m streamlit run app.py
 ```
 
-For Streamlit Community Cloud, put the extracted files in a repository and select `app.py` as the main file. Include the entire templates folder. The simple export uses `templates/simple_assignment_workbook.xlsx`, and the optional detailed export uses `templates/assignment_workbook.xlsx`. Installation and publishing are not performed by this package.
+For Streamlit Community Cloud, put the extracted files in a repository and select `app.py` as the main file. Include the entire templates folder. Ward A uses `templates/simple_assignment_workbook.xlsx` and the optional `templates/assignment_workbook.xlsx`. Peds EM uses `templates/peds_em_assignment_workbook.xlsx`. Installation and publishing are not performed by this package.
 
-## The matching workflow
+## Peds EM workflow
+
+Choose Peds EM in the sidebar, then work from left to right:
+
+1. Upload the full resident rotation schedule and choose the block. A master schedule already loaded for Ward A is available here. The master identifies the local resident roster and each resident's Peds EM dates.
+2. Upload the resident QGenda shifts. The app reads the Calendar By Staff assignments and links the names in Schedule Notes to the exact date, staff placeholder, and task. A note from another date is never reused to fill an unnamed shift.
+3. Upload the faculty QGenda shifts. Task labels identify whether each file contains residents, faculty, or both. Either upload step can accept a combined export. Repeated assignments across files are counted once.
+4. Review the assignments and download Excel. Include controls the exported rows. Filtering the display does not change selections. The standard workbook contains only the two evaluation lists, with three columns: rotation, evaluator, and person being evaluated.
+
+The Peds EM and Ward A flows retain their own dates, shift inputs, review selections, and notes. The resident master and saved name mappings are shared. Changing the Peds EM rules does not clear Ward A inputs.
+
+### Peds EM matching rules
+
+The starting rule requires at least two separate resident shifts with the same faculty member, following Emma's instruction to match people who work together more than once. Each shared resident shift must have at least one minute of overlap. These thresholds are editable in Utilities. Two assignments that meet only at a handoff time have no overlap.
+
+Resident shifts must start within the selected block and within that resident's Peds EM rotation in the annual schedule. A shift starting on the final day can continue into the next morning. Keep the following day's faculty coverage in the upload to match those hours. Faculty shifts are compared using their actual time intervals, including overnight duties and the intentionally overlapping evening roles.
+
+The default resident task labels are Peds Res 6a-3p, 9a-6p, 2p-11p, 5p-2a, and 10p-7a. The default faculty labels are Peds Day 6a-2p, Peds Eve A 2p-10p, Peds Eve B 3p-11p, and Peds ON 10p-6a. Utilities can change these labels when QGenda changes. The times in the task labels determine shift hours.
+
+Duplicate uploads and multiple faculty duty segments during the same resident shift do not create extra shared shifts. Overlap minutes are counted once for the pair. Every qualifying resident-attending pair produces one assignment in each enabled evaluation direction. No Peds EM resident-to-resident assignments are created.
+
+Only residents identified by the master roster and its Peds EM dates are matched. Other trainees in the Emergency Medicine export are excluded from the local assignment list. Complete names and explicit saved aliases are accepted. Partial or conflicting names require review.
+
+An unnamed local Peds OSR shift remains visible in Resident names to confirm. Choose the exact date and shift, then select a resident from the master schedule. The correction is saved for that shift only and can be removed. Do not create a global name mapping from Peds OSR to a person because the placeholder represents different residents across shifts.
+
+Missing shifts or coverage remain visible for review while independently supported matches stay selected. Pairs that depend on ambiguous assignments start unchecked. The overlap details in the app and optional CSV show the supporting intervals, including pairs that fall below the shared-shift minimum.
+
+### Peds EM source check
+
+The supplied resident-only and combined faculty exports were inspected. Resident names appear in the footer Schedule Notes rather than native Excel comments. Three Block 6 local slots lack a resident note: November 27, 5p-2a, December 8, 2p-11p, and December 9, 2p-11p. These remain for manual identification. December 14 resident shifts belong to the following block, while December 14 faculty coverage may still support a December 13 overnight resident shift.
+
+## Ward A workflow
 
 1. Upload the full resident schedule and select the block. The supplied annual schedule is recognized, including continuation rows and partial-block rotations.
 2. Upload the wards workbook. The app reads Blue Team, White Team, Night Team, and Night ED Admit worksheets from the same file. Saturday night cross-cover is recognized and can be included through Utilities. Other rotations and setup worksheets are not matched. You can also upload separate team files or add dated manual assignments.
@@ -83,15 +114,16 @@ The sidebar Utilities section can change:
 - Separate minimum shared scheduled days for attending and resident-to-resident evaluations, and the enabled evaluation directions.
 - Additional fixed attending assignments.
 - Night rotation names, hospitalist Night Call task labels, minimum nights, peer groups, and Saturday cross-cover inclusion.
+- Peds EM resident and faculty task labels, rotation names, shared-shift and minute thresholds, and evaluation directions.
 - Resident and attending name mappings.
 - Column profiles for unfamiliar rectangular exports.
 - Saved draft rules for future rotations.
 
-A new rotation draft does not activate a matcher for that rotation. Its matching logic still needs to be implemented and checked.
+A new rotation draft does not activate a matcher for that rotation. Ward A and Peds EM are implemented. Other drafts still need matching logic and validation.
 
 An import profile records a worksheet, a header row, and the columns that represent each required field. It can recognize a column after its position changes if its header remains the same. A different calendar or card layout may need a new parser. PDF, image, and legacy XLS inputs are outside this version.
 
-## Excel output
+## Ward A Excel output
 
 Download Excel produces a simple workbook with one row per selected assignment. It has four columns: Rotation, Team, the person completing the evaluation, and the person being evaluated. Rows are sorted by team and then by name.
 
@@ -113,7 +145,7 @@ Excel is a snapshot of one run. Changes to source schedules or rules require a n
 
 Utilities saves settings to `data/settings.json` by default. Set `WARD_A_DATA_DIR` to a persistent directory if your deployment provides one. Use Download settings to keep a backup and restore it through Utilities when needed.
 
-Older settings are upgraded when loaded or restored. Existing rules and mappings are retained. Version 0.1 settings gain resident-to-resident controls, and settings from before version 0.4 gain night-call controls. Once those settings exist, the app preserves your selections and thresholds, including decisions to disable peer or night evaluations. Settings continue to use schema version 1.
+Older settings are upgraded when loaded or restored. Existing rules and mappings are retained. Version 0.1 settings gain resident-to-resident controls, settings from before version 0.4 gain night-call controls, and settings from before version 0.5 gain Peds EM controls. Once those settings exist, the app preserves your selections and thresholds, including decisions to disable peer or night evaluations. Settings continue to use schema version 1.
 
 Settings survive app restarts only when the host retains that directory. Streamlit Community Cloud storage can reset during deployment or host restarts, so a downloaded settings backup is the portable copy. This version does not connect to an external archive.
 
@@ -138,4 +170,4 @@ python -m pytest -q tests
 
 ## Next modules
 
-Resident-to-rotation evaluations, daytime ED Admit, Ward B, and the other rotations in the original email are not implemented in version 0.4.1. The settings structure leaves room to add each rotation and its rules separately.
+Resident-to-rotation evaluations, daytime ED Admit, Ward B, and the other rotations in the original email are not implemented in version 0.5.0. The settings structure leaves room to add each rotation and its rules separately.
